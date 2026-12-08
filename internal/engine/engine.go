@@ -1,3 +1,4 @@
+// Package engine schedules jobs and runs isolated, bounded executors with lease-aware completion.
 package engine
 
 import (
@@ -10,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -22,15 +24,16 @@ import (
 )
 
 type Config struct {
-	PHPBin             string
-	PHPEntry           string // CLI entrypoint script (e.g. artisan, think, bin/console, bin/worker.php)
-	PHPCommand         string // optional sub-command before handler (e.g. task:exec)
-	PHPWorkDir         string
-	HTTPBaseURL        string
-	HTTPAuthKey        string
-	PollInterval       time.Duration
-	LeaseRenewInterval time.Duration // optional; defaults to 30s
-	LeaseTTL           time.Duration // optional; defaults to 90s
+	PHPBin              string
+	PHPEntry            string // CLI entrypoint script (e.g. artisan, think, bin/console, bin/worker.php)
+	PHPCommand          string // optional sub-command before handler (e.g. task:exec)
+	PHPWorkDir          string
+	HTTPBaseURL         string
+	HTTPAuthKey         string
+	PollInterval        time.Duration
+	LeaseRenewInterval  time.Duration // optional; defaults to 30s
+	ShutdownGracePeriod time.Duration // defaults to 10s
+	LeaseTTL            time.Duration // optional; defaults to 90s
 }
 
 type ExecResult struct {
@@ -53,6 +56,8 @@ type Engine struct {
 	mu               sync.Mutex
 	running          bool
 	cancel           context.CancelFunc
+	executionCtx     context.Context
+	executionCancel  context.CancelFunc
 	wg               sync.WaitGroup
 	queueWorkers     map[string]bool
 	activePartitions map[string]map[string]bool // queue -> partitionKey -> active
@@ -74,7 +79,7 @@ func New(st store.Store, cfg Config, customExec Executor) *Engine {
 			MaxIdleConnsPerHost: 128,
 			IdleConnTimeout:     90 * time.Second,
 		}
-		customExec = &DefaultExecutor{cfg: cfg, client: &http.Client{Transport: transport}}
+		customExec = &DefaultExecutor{cfg: cfg, client: &http.Client{Transport: transport, CheckRedirect: checkRedirect}}
 	}
 	return &Engine{
 		store:            st,
@@ -94,6 +99,7 @@ func (e *Engine) Start(parent context.Context) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	e.cancel = cancel
+	e.executionCtx, e.executionCancel = context.WithCancel(context.Background())
 	e.running = true
 	e.mu.Unlock()
 
@@ -165,7 +171,24 @@ func (e *Engine) Stop() {
 	if cancel != nil {
 		cancel()
 	}
-	e.wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		e.wg.Wait()
+		close(done)
+	}()
+	grace := e.cfg.ShutdownGracePeriod
+	if grace <= 0 {
+		grace = 10 * time.Second
+	}
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		e.executionCancel()
+		<-done
+	}
+	e.executionCancel()
 }
 
 func (e *Engine) Notify() {
@@ -215,6 +238,9 @@ func (e *Engine) runQueueDispatcher(ctx context.Context, queueName string) {
 			maxConc = 1
 		}
 		for {
+			if ctx.Err() != nil {
+				return
+			}
 			inflightMu.Lock()
 			if inflight >= maxConc {
 				inflightMu.Unlock()
@@ -229,7 +255,10 @@ func (e *Engine) runQueueDispatcher(ctx context.Context, queueName string) {
 					partCopy[k] = true
 				}
 			}
-			job := e.store.ClaimNext(queueName, time.Now(), partCopy)
+			job, err := e.store.ClaimNext(queueName, time.Now(), partCopy)
+			if err != nil {
+				log.Printf("claim queue=%s: %v", queueName, err)
+			}
 			if job == nil {
 				e.mu.Unlock()
 				return
@@ -257,7 +286,7 @@ func (e *Engine) runQueueDispatcher(ctx context.Context, queueName string) {
 					inflightMu.Unlock()
 					e.Notify()
 				}()
-				e.executeJob(ctx, j, defaultTimeout)
+				e.executeJob(e.executionCtx, j, defaultTimeout)
 			}(job, qCfg.TimeoutSec)
 		}
 	}
@@ -339,20 +368,36 @@ func (e *Engine) executeJob(parent context.Context, job *store.Job, defaultTimeo
 		log.Printf("[taskd] skipping Complete() for job=%s because execution lease was lost", job.ID)
 		return
 	}
+	if parent.Err() != nil {
+		if err := e.store.Interrupt(job.ID); err != nil {
+			log.Printf("release interrupted job=%s: %v", job.ID, err)
+		}
+		return
+	}
+	if res.Err == nil && ctx.Err() != nil {
+		res.Err = ctx.Err()
+	}
 	if res.Err == nil {
-		e.store.Complete(job.ID, store.StatusSucceeded, res.Stdout, res.Stderr, "", time.Time{})
+		e.complete(job.ID, store.StatusSucceeded, res.Stdout, res.Stderr, "", time.Time{})
 		return
 	}
 
 	errMsg := res.Err.Error()
-	// Decide retry vs dead-letter (NoRetry skips retries immediately, matching ibntask TaskNoRetryException).
+	// Decide retry vs dead-letter; NoRetry skips retries immediately.
 	if !res.NoRetry && job.Attempts <= job.MaxRetries {
 		delaySec := e.retryDelayForAttempt(job)
 		nextAt := time.Now().Add(time.Duration(delaySec) * time.Second)
-		e.store.Complete(job.ID, store.StatusPending, res.Stdout, res.Stderr, errMsg, nextAt)
+		e.complete(job.ID, store.StatusPending, res.Stdout, res.Stderr, errMsg, nextAt)
 		return
 	}
-	e.store.Complete(job.ID, store.StatusDead, res.Stdout, res.Stderr, errMsg, time.Time{})
+	e.complete(job.ID, store.StatusDead, res.Stdout, res.Stderr, errMsg, time.Time{})
+}
+
+// complete reports storage failures instead of treating an uncommitted result as durable.
+func (e *Engine) complete(id string, status store.JobStatus, stdout, stderr, errMsg string, next time.Time) {
+	if err := e.store.Complete(id, status, stdout, stderr, errMsg, next); err != nil {
+		log.Printf("complete job=%s: %v", id, err)
+	}
 }
 
 func (e *Engine) retryDelayForAttempt(job *store.Job) int {
@@ -411,21 +456,25 @@ func (e *Engine) tickCrons(now time.Time) {
 			continue
 		}
 		if expr.Matches(now) {
-			e.TriggerCron(spec, now)
+			if _, err := e.TriggerCron(spec, now); err != nil {
+				log.Printf("trigger cron=%s: %v", spec.ID, err)
+			}
 		}
 	}
 }
 
-func (e *Engine) TriggerCron(spec store.CronSpec, now time.Time) (*store.Job, bool) {
+func (e *Engine) TriggerCron(spec store.CronSpec, now time.Time) (*store.Job, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
 	if expr, err := cron.Parse(spec.Expr); err == nil {
 		spec.LastRunAt = now
 		spec.NextRunAt = expr.Next(now)
-		e.store.UpsertCron(spec)
+		if err := e.store.UpsertCron(spec); err != nil {
+			return nil, err
+		}
 	}
-	job, dup := e.store.Enqueue(&store.Job{
+	job, err := e.store.Enqueue(&store.Job{
 		Queue:        spec.Queue,
 		Executor:     spec.Executor,
 		Handler:      spec.Handler,
@@ -435,8 +484,11 @@ func (e *Engine) TriggerCron(spec store.CronSpec, now time.Time) (*store.Job, bo
 		TimeoutSec:   spec.TimeoutSec,
 		RetryDelays:  spec.RetryDelays,
 	})
+	if err != nil {
+		return nil, err
+	}
 	e.Notify()
-	return job, dup
+	return job, nil
 }
 
 // DefaultExecutor supports php-cli, http, and shell executors with process-group timeout kill.
@@ -490,10 +542,11 @@ func (d *DefaultExecutor) execPipeline(ctx context.Context, job *store.Job) Exec
 			return ExecResult{Stdout: allOut.String(), Stderr: allErr.String(), Err: ctx.Err()}
 		}
 		type branchRes struct {
-			label  string
-			stdout string
-			stderr string
-			err    error
+			label   string
+			stdout  string
+			stderr  string
+			err     error
+			noRetry bool
 		}
 		results := make([]branchRes, len(branches))
 		var wg sync.WaitGroup
@@ -532,10 +585,11 @@ func (d *DefaultExecutor) execPipeline(ctx context.Context, job *store.Job) Exec
 					}
 					if r.Err != nil {
 						results[idx] = branchRes{
-							label:  strings.Join(labels, " -> "),
-							stdout: bOut.String(),
-							stderr: bErr.String(),
-							err:    fmt.Errorf("stage %d [%s]: %w", stageIdx+1, st.Handler, r.Err),
+							label:   strings.Join(labels, " -> "),
+							stdout:  bOut.String(),
+							stderr:  bErr.String(),
+							err:     fmt.Errorf("stage %d [%s]: %w", stageIdx+1, st.Handler, r.Err),
+							noRetry: r.NoRetry,
 						}
 						return
 					}
@@ -550,7 +604,9 @@ func (d *DefaultExecutor) execPipeline(ctx context.Context, job *store.Job) Exec
 		wg.Wait()
 
 		var stageErrs []string
+		noRetry := false
 		for _, r := range results {
+			noRetry = noRetry || r.noRetry
 			if r.stdout != "" {
 				fmt.Fprintf(&allOut, "[Stage %d | %s]\n%s", stageIdx+1, r.label, r.stdout)
 			}
@@ -563,9 +619,10 @@ func (d *DefaultExecutor) execPipeline(ctx context.Context, job *store.Job) Exec
 		}
 		if len(stageErrs) > 0 {
 			return ExecResult{
-				Stdout: allOut.String(),
-				Stderr: allErr.String(),
-				Err:    fmt.Errorf("%s", strings.Join(stageErrs, "; ")),
+				Stdout:  allOut.String(),
+				Stderr:  allErr.String(),
+				Err:     fmt.Errorf("%s", strings.Join(stageErrs, "; ")),
+				NoRetry: noRetry,
 			}
 		}
 	}
@@ -633,8 +690,17 @@ func (d *DefaultExecutor) execHTTP(ctx context.Context, job *store.Job) ExecResu
 		return ExecResult{Err: err}
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 65536))
-	_, _ = io.Copy(io.Discard, resp.Body)
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 65536))
+	if readErr == nil {
+		// Drain without retaining more bytes, and verify the complete response reached EOF.
+		_, readErr = io.Copy(io.Discard, resp.Body)
+	}
+	if ctx.Err() != nil {
+		readErr = ctx.Err()
+	}
+	if readErr != nil {
+		return ExecResult{Stdout: string(raw), Err: fmt.Errorf("read http response: %w", readErr)}
+	}
 	if resp.StatusCode >= 400 {
 		noRetry := resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity || resp.Header.Get("X-Taskd-No-Retry") == "1"
 		return ExecResult{Stdout: string(raw), Err: fmt.Errorf("http status %d", resp.StatusCode), NoRetry: noRetry}
@@ -642,29 +708,63 @@ func (d *DefaultExecutor) execHTTP(ctx context.Context, job *store.Job) ExecResu
 	return ExecResult{Stdout: string(raw)}
 }
 
+// checkRedirect strips management credentials whenever the redirect chain changes origin.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("stopped after 10 redirects")
+	}
+	for _, previous := range via {
+		if !strings.EqualFold(previous.URL.Scheme, req.URL.Scheme) ||
+			!strings.EqualFold(previous.URL.Host, req.URL.Host) {
+			req.Header.Del("X-Taskd-Token")
+			break
+		}
+	}
+	return nil
+}
+
+// cappedBuffer retains only the output prefix while acknowledging all bytes to keep pipes draining.
+type cappedBuffer struct{ data []byte }
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	remaining := 32*1024 - len(b.data)
+	if remaining > 0 {
+		if len(p) > remaining {
+			p = p[:remaining]
+		}
+		b.data = append(b.data, p...)
+	}
+	return n, nil
+}
+
+func (b *cappedBuffer) String() string { return string(b.data) }
+
 func runCommandWithGroupKill(ctx context.Context, cmd *exec.Cmd) ExecResult {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var stdout, stderr bytes.Buffer
+	// Configure cancellation before Start: CommandContext must never kill only the leader
+	// while its children keep running or hold stdout/stderr pipes open.
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return os.ErrProcessDone
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.WaitDelay = 3 * time.Second
+	var stdout, stderr cappedBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return ExecResult{Err: err}
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		err = ctx.Err()
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-
-	select {
-	case err := <-done:
-		noRetry := false
-		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 64 {
-			noRetry = true
-		}
-		return ExecResult{Stdout: stdout.String(), Stderr: stderr.String(), Err: err, NoRetry: noRetry}
-	case <-ctx.Done():
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		<-done
-		return ExecResult{Stdout: stdout.String(), Stderr: stderr.String(), Err: ctx.Err()}
+	noRetry := false
+	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 64 {
+		noRetry = true
 	}
+	return ExecResult{Stdout: stdout.String(), Stderr: stderr.String(), Err: err, NoRetry: noRetry}
 }

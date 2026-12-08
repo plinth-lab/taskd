@@ -130,6 +130,9 @@ func parseField(field string, minVal, maxVal int, dst []bool) error {
 		}
 		for v := start; v <= end; v += step {
 			dst[v] = true
+			if step > end-v {
+				break
+			}
 		}
 	}
 	return nil

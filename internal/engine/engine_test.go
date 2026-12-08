@@ -156,10 +156,13 @@ func TestUniqueKeyDedupAndRetryBackoff(t *testing.T) {
 	}
 	st.EnsureQueue(store.QueueConfig{Name: "retryq", Concurrency: 1, TimeoutSec: 5})
 
-	j1, dup1 := st.Enqueue(&store.Job{Queue: "retryq", Handler: "flaky", UniqueKey: "k1", RetryDelays: []int{1}})
-	j2, dup2 := st.Enqueue(&store.Job{Queue: "retryq", Handler: "flaky", UniqueKey: "k1"})
-	if dup1 || !dup2 || j1.ID != j2.ID {
-		t.Fatalf("expected unique_key dedup: dup1=%v dup2=%v ids=%s/%s", dup1, dup2, j1.ID, j2.ID)
+	j1, err1 := st.Enqueue(&store.Job{Queue: "retryq", Handler: "flaky", UniqueKey: "k1", RetryDelays: []int{1}})
+	j2, err2 := st.Enqueue(&store.Job{Queue: "retryq", Handler: "flaky", UniqueKey: "k1"})
+	if err1 != nil || err2 != nil {
+		t.Fatalf("enqueue: %v %v", err1, err2)
+	}
+	if j1.Duplicate || !j2.Duplicate || j1.ID != j2.ID {
+		t.Fatalf("expected unique_key dedup: dup1=%v dup2=%v ids=%s/%s", j1.Duplicate, j2.Duplicate, j1.ID, j2.ID)
 	}
 
 	var calls int32

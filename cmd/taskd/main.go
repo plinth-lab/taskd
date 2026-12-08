@@ -1,3 +1,4 @@
+// Command taskd configures storage, dispatch, HTTP serving and bounded graceful shutdown.
 package main
 
 import (
@@ -27,6 +28,7 @@ type fileConfig struct {
 	RedisPassword string              `json:"redis_password"`
 	RedisDB       int                 `json:"redis_db"`
 	RedisPrefix   string              `json:"redis_prefix"`
+	StrictAuth    bool                `json:"strict_auth"`
 	Token         string              `json:"token"`
 	PHPBin        string              `json:"php_bin"`
 	PHPEntry      string              `json:"php_entry"`
@@ -50,7 +52,8 @@ func main() {
 	phpEntry := flag.String("php-entry", "artisan", "PHP CLI entrypoint (e.g. artisan, think, bin/console)")
 	phpCmd := flag.String("php-cmd", "task:exec", "PHP CLI command passed before handler (empty to omit)")
 	phpCwd := flag.String("php-cwd", "", "PHP project root directory")
-	token := flag.String("token", "", "optional X-Taskd-Token auth header")
+	token := flag.String("token", "", "X-Taskd-Token authentication secret")
+	strictAuth := flag.Bool("strict-auth", false, "reject non-loopback listeners without authentication")
 	flag.Parse()
 
 	fc := fileConfig{
@@ -62,6 +65,7 @@ func main() {
 		RedisPassword: *redisPass,
 		RedisDB:       *redisDB,
 		Token:         *token,
+		StrictAuth:    *strictAuth,
 		PHPBin:        *phpBin,
 		PHPEntry:      *phpEntry,
 		PHPCommand:    *phpCmd,
@@ -76,8 +80,19 @@ func main() {
 			log.Fatalf("parse config %s: %v", *cfgPath, err)
 		}
 	}
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "strict-auth" {
+			fc.StrictAuth = *strictAuth
+		}
+	})
 	if fc.Driver == "" {
 		fc.Driver = "file"
+	}
+
+	if warning, err := server.ListenPolicy(fc.Addr, fc.Token, fc.StrictAuth); err != nil {
+		log.Fatal(err)
+	} else if warning != "" {
+		log.Print(warning)
 	}
 
 	var (
@@ -100,16 +115,24 @@ func main() {
 	defer func() { _ = st.Close() }()
 
 	// Ensure default serial & parallel queues exist.
-	st.EnsureQueue(store.QueueConfig{Name: "serial_default", Concurrency: 1, TimeoutSec: 300, Description: "默认单进程串行队列"})
-	st.EnsureQueue(store.QueueConfig{Name: "parallel_fast", Concurrency: 4, TimeoutSec: 300, Description: "默认多进程并行队列"})
+	if err := st.EnsureQueue(store.QueueConfig{Name: "serial_default", Concurrency: 1, TimeoutSec: 300, Description: "默认单进程串行队列"}); err != nil {
+		log.Fatal(err)
+	}
+	if err := st.EnsureQueue(store.QueueConfig{Name: "parallel_fast", Concurrency: 4, TimeoutSec: 300, Description: "默认多进程并行队列"}); err != nil {
+		log.Fatal(err)
+	}
 	for _, q := range fc.Queues {
-		st.EnsureQueue(q)
+		if err := st.EnsureQueue(q); err != nil {
+			log.Fatal(err)
+		}
 	}
 	now := time.Now()
 	for _, c := range fc.Crons {
 		if expr, err := cron.Parse(c.Expr); err == nil {
 			c.NextRunAt = expr.Next(now)
-			st.UpsertCron(c)
+			if err := st.UpsertCron(c); err != nil {
+				log.Fatal(err)
+			}
 		} else {
 			log.Printf("skip invalid cron %q (%s): %v", c.ID, c.Expr, err)
 		}
@@ -146,7 +169,10 @@ func main() {
 	log.Println("taskd shutting down...")
 	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	// Stop dispatch immediately, independently of the HTTP drain deadline.
+	stopped := make(chan struct{})
+	go func() { eng.Stop(); close(stopped) }()
 	_ = srv.Shutdown(shutCtx)
-	eng.Stop()
+	<-stopped
 	log.Println("taskd stopped cleanly")
 }

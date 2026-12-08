@@ -1,0 +1,328 @@
+<!doctype html>
+<!-- Embedded task dashboard: session-scoped authentication and text-only API rendering. -->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>taskd · 轻量任务引擎</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      background: light-dark(#f5f7fa, #0f172a);
+      color: light-dark(#1f2329, #e2e8f0);
+    }
+
+    body {
+      margin: 0;
+    }
+
+    header {
+      background: #0f172a;
+      color: #fff;
+      padding: 18px 24px;
+    }
+
+    main {
+      max-width: 1180px;
+      margin: 20px auto;
+      padding: 0 20px;
+      display: grid;
+      gap: 18px;
+    }
+
+    .card {
+      background: light-dark(#fff, #1e293b);
+      border: 1px solid light-dark(#d1d5db, #64748b);
+      border-radius: 10px;
+      padding: 16px;
+      min-width: 0;
+      overflow-x: auto;
+    }
+
+    h2 {
+      margin: 0 0 12px;
+      font-size: 16px;
+    }
+
+    form {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
+
+    input, button {
+      font: inherit;
+      padding: 8px 12px;
+      border: 1px solid #94a3b8;
+      border-radius: 6px;
+    }
+
+    input {
+      min-width: 0;
+      max-width: 100%;
+      box-sizing: border-box;
+    }
+
+    button {
+      cursor: pointer;
+    }
+
+    button:disabled {
+      cursor: wait;
+      opacity: 0.6;
+    }
+
+    :focus-visible {
+      outline: 3px solid #3b82f6;
+      outline-offset: 2px;
+    }
+
+    #status {
+      white-space: pre-wrap;
+    }
+
+    #status[data-error="true"] {
+      color: light-dark(#b91c1c, #fca5a5);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    th, td {
+      border-bottom: 1px solid light-dark(#e2e8f0, #64748b);
+      padding: 8px 10px;
+      text-align: left;
+      overflow-wrap: anywhere;
+      max-width: 320px;
+    }
+
+    th {
+      white-space: nowrap;
+    }
+  </style>
+</head>
+<body>
+  <header><strong>taskd · 轻量任务引擎（串行 / 并行 / Cron）</strong></header>
+  <main>
+    <section class="card" aria-label="认证与刷新">
+      <form id="credentials">
+        <label for="token">X-Taskd-Token</label>
+        <input
+          id="token"
+          type="password"
+          autocomplete="off"
+          placeholder="输入服务配置中的 token"
+        >
+        <button type="submit">保存并刷新</button>
+        <button id="clear-token" type="button">清除凭据</button>
+        <button id="refresh" type="button">刷新</button>
+      </form>
+      <p>凭据仅保存在当前标签页会话中。每 3 秒自动刷新。</p>
+      <p id="status" role="status" aria-live="polite">正在加载…</p>
+    </section>
+    <section class="card">
+      <h2>队列状态</h2>
+      <table id="queues" aria-label="队列状态"></table>
+    </section>
+    <section class="card">
+      <h2>定时任务（Cron）</h2>
+      <table id="crons" aria-label="定时任务"></table>
+    </section>
+    <section class="card">
+      <h2>最近任务（Jobs）</h2>
+      <table id="jobs" aria-label="最近任务"></table>
+    </section>
+  </main>
+  <script>
+    const tokenInput = document.getElementById('token');
+    const status = document.getElementById('status');
+    const storageKey = 'taskd.token';
+    let token = '';
+    let busy = false;
+    let authFailed = false;
+    let credentialVersion = 0;
+
+    try {
+      token = sessionStorage.getItem(storageKey) || '';
+      tokenInput.value = token;
+    } catch (error) {
+      // Restricted storage still permits an in-memory token for this page.
+    }
+
+    function showStatus(message, isError = false) {
+      status.textContent = message;
+      status.dataset.error = String(isError);
+    }
+
+    async function request(url, method = 'GET') {
+      const response = await fetch(url, {
+        method,
+        headers: token ? { 'X-Taskd-Token': token } : {},
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!response.ok) {
+        if (response.status === 401) {
+          authFailed = true;
+          throw new Error('认证失败（HTTP 401）：请输入正确的 X-Taskd-Token 并点击“保存并刷新”。');
+        }
+        throw new Error('请求失败（HTTP ' + response.status + '）：请检查服务状态后重试。');
+      }
+      const payload = await response.json();
+      if (payload.ok === false) {
+        throw new Error(payload.error || '操作失败，请检查服务日志后重试。');
+      }
+      return payload;
+    }
+
+    function actionButton(label, url) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = label;
+      button.addEventListener('click', async () => {
+        const version = credentialVersion;
+        button.disabled = true;
+        try {
+          await request(url, 'POST');
+          if (version === credentialVersion) await refresh();
+        } catch (error) {
+          if (version === credentialVersion) {
+            showStatus(error.message || '网络连接失败，请检查服务后重试。', true);
+          }
+        } finally {
+          button.disabled = false;
+        }
+      });
+      return button;
+    }
+
+    // API values are text nodes, never markup or inline event handler source.
+    function renderTable(id, headings, rows) {
+      const table = document.getElementById(id);
+      const head = document.createElement('thead');
+      const header = document.createElement('tr');
+      for (const heading of headings) {
+        const cell = document.createElement('th');
+        cell.scope = 'col';
+        cell.textContent = heading;
+        header.appendChild(cell);
+      }
+      head.appendChild(header);
+      const body = document.createElement('tbody');
+      for (const values of rows) {
+        const row = document.createElement('tr');
+        for (const value of values) {
+          const cell = document.createElement('td');
+          if (value instanceof Node) {
+            cell.appendChild(value);
+          } else {
+            cell.textContent = String(value ?? '-');
+          }
+          row.appendChild(cell);
+        }
+        body.appendChild(row);
+      }
+      if (!rows.length) {
+        const row = document.createElement('tr');
+        const cell = document.createElement('td');
+        cell.colSpan = headings.length;
+        cell.textContent = '暂无数据';
+        row.appendChild(cell);
+        body.appendChild(row);
+      }
+      table.replaceChildren(head, body);
+    }
+
+    async function refresh() {
+      if (busy) return;
+      busy = true;
+      const version = credentialVersion;
+      document.getElementById('refresh').disabled = true;
+      try {
+        const [queues, crons, jobs] = await Promise.all([
+          request('/api/queues'),
+          request('/api/crons'),
+          request('/api/jobs?limit=50')
+        ]);
+        if (version !== credentialVersion) return;
+        renderTable('queues', ['队列', '模式', '并发', '待执行', '运行中', '成功', '死信', '操作'],
+          (queues.queues || []).map(q => [
+            q.name, q.concurrency === 1 ? '单进程串行' : '多进程并行',
+            q.concurrency, q.pending, q.running, q.succeeded, q.dead,
+            actionButton(q.paused ? '恢复' : '暂停',
+              '/api/queues/' + encodeURIComponent(q.name) + '/' + (q.paused ? 'resume' : 'pause'))
+          ]));
+        renderTable('crons', ['ID', '名称', 'Cron', '队列', 'Handler', '下次运行', '操作'],
+          (crons.crons || []).map(c => [
+            c.id, c.name, c.expr, c.queue, c.handler, c.next_run_at,
+            actionButton('立即执行', '/api/crons/' + encodeURIComponent(c.id) + '/trigger')
+          ]));
+        renderTable('jobs', ['ID', '队列', 'Handler', '状态', '尝试', '耗时', '错误/输出', '操作'],
+          (jobs.jobs || []).map(j => [
+            j.id, j.queue, j.handler, j.status, j.attempts, (j.duration_ms || 0) + 'ms',
+            String(j.error || j.stdout || '').slice(0, 120),
+            j.status !== 'running'
+              ? actionButton('重试', '/api/jobs/' + encodeURIComponent(j.id) + '/retry')
+              : '-'
+          ]));
+        showStatus('已刷新 · ' + new Date().toLocaleTimeString());
+      } catch (error) {
+        if (version !== credentialVersion) return;
+        // Clear stale results so a failed refresh cannot be mistaken for current data.
+        for (const id of ['queues', 'crons', 'jobs']) {
+          document.getElementById(id).replaceChildren();
+        }
+        showStatus(error.message || '网络连接失败，请检查服务后重试。', true);
+      } finally {
+        busy = false;
+        document.getElementById('refresh').disabled = false;
+      }
+    }
+
+    document.getElementById('credentials').addEventListener('submit', async event => {
+      event.preventDefault();
+      if (busy) return;
+      token = tokenInput.value;
+      authFailed = false;
+      let storageFailed = false;
+      try {
+        sessionStorage.setItem(storageKey, token);
+      } catch (error) {
+        storageFailed = true;
+      }
+      await refresh();
+      if (storageFailed) {
+        showStatus(status.textContent + '\n会话存储不可用，凭据仅在当前页面生效。', true);
+      }
+    });
+    document.getElementById('clear-token').addEventListener('click', () => {
+      credentialVersion += 1;
+      token = '';
+      tokenInput.value = '';
+      authFailed = true;
+      try {
+        sessionStorage.removeItem(storageKey);
+      } catch (error) {
+        // The in-memory credential is already cleared if storage is unavailable.
+      }
+      for (const id of ['queues', 'crons', 'jobs']) {
+        document.getElementById(id).replaceChildren();
+      }
+      showStatus('凭据已清除。请输入 token 后保存，或在无 token 的本地服务上点击刷新。');
+    });
+    document.getElementById('refresh').addEventListener('click', () => {
+      authFailed = false;
+      void refresh();
+    });
+    void refresh();
+    setInterval(() => {
+      if (!authFailed) void refresh();
+    }, 3000);
+  </script>
+</body>
+</html>

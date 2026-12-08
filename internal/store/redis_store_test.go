@@ -10,12 +10,15 @@ import (
 
 func newTestRedisPair(t *testing.T) (*RedisStore, *RedisStore, func()) {
 	t.Helper()
-	prefix := fmt.Sprintf("taskd_test_%d", time.Now().UnixNano())
-	a, err := NewRedisStoreWithNodeID("127.0.0.1:6379", "", 0, prefix, 500, "node-A")
-	if err != nil {
-		t.Skipf("local redis unavailable: %v", err)
+	if testRedisAddr == "" {
+		t.Skip("sandbox denies local sockets; Redis socket integration unavailable")
 	}
-	b, err := NewRedisStoreWithNodeID("127.0.0.1:6379", "", 0, prefix, 500, "node-B")
+	prefix := fmt.Sprintf("taskd_test_%d", time.Now().UnixNano())
+	a, err := NewRedisStoreWithNodeID(testRedisAddr, "", 0, prefix, 500, "node-A")
+	if err != nil {
+		t.Fatalf("isolated redis unavailable: %v", err)
+	}
+	b, err := NewRedisStoreWithNodeID(testRedisAddr, "", 0, prefix, 500, "node-B")
 	if err != nil {
 		_ = a.Close()
 		t.Fatalf("node-B connect failed: %v", err)
@@ -51,7 +54,7 @@ func TestRedisMultiNodeClaimMutualExclusion(t *testing.T) {
 	worker := func(name string, st *RedisStore) {
 		defer wg.Done()
 		for {
-			j := st.ClaimNext("q1", time.Now(), nil)
+			j, _ := st.ClaimNext("q1", time.Now(), nil)
 			if j == nil {
 				return
 			}
@@ -85,17 +88,17 @@ func TestRedisMultiNodePartitionExclusion(t *testing.T) {
 	j1, _ := a.Enqueue(&Job{Queue: "qpart", Handler: "h1", PartitionKey: "app_1001"})
 	j2, _ := a.Enqueue(&Job{Queue: "qpart", Handler: "h2", PartitionKey: "app_1001"})
 
-	c1 := a.ClaimNext("qpart", time.Now(), nil)
+	c1, _ := a.ClaimNext("qpart", time.Now(), nil)
 	if c1 == nil || c1.ID != j1.ID {
 		t.Fatalf("expected node-A to claim %s, got %+v", j1.ID, c1)
 	}
 	// Node B must NOT claim j2 while j1 (same PartitionKey) is running with an active lease on node-A.
-	if c2 := b.ClaimNext("qpart", time.Now(), nil); c2 != nil {
+	if c2, _ := b.ClaimNext("qpart", time.Now(), nil); c2 != nil {
 		t.Fatalf("expected node-B to be blocked by cluster PartitionKey, but claimed %s", c2.ID)
 	}
 	// Complete j1 on node-A, then node-B can immediately claim j2.
 	a.Complete(j1.ID, StatusSucceeded, "ok", "", "", time.Time{})
-	c2 := b.ClaimNext("qpart", time.Now(), nil)
+	c2, _ := b.ClaimNext("qpart", time.Now(), nil)
 	if c2 == nil || c2.ID != j2.ID {
 		t.Fatalf("expected node-B to claim %s after j1 finished, got %+v", j2.ID, c2)
 	}
@@ -118,20 +121,23 @@ func TestRedisMultiNodeCronLeaderAndDedup(t *testing.T) {
 		t.Fatalf("node-B should take over cron leader after TTL expiry")
 	}
 
-	// Concurrent cron enqueue dedup across nodes, even after fast completion within same minute.
+	// A completed job releases its unique key for subsequent enqueue.
 	a.EnsureQueue(QueueConfig{Name: "qcron", Concurrency: 1, TimeoutSec: 60})
 	uKey := "cron:daily_job:29999999"
-	jA, dupA := a.Enqueue(&Job{Queue: "qcron", Handler: "cron/h", UniqueKey: uKey})
-	if dupA {
+	jA, errA := a.Enqueue(&Job{Queue: "qcron", Handler: "cron/h", UniqueKey: uKey})
+	if errA != nil || jA.Duplicate {
 		t.Fatalf("first cron enqueue should not be dup")
 	}
-	c := a.ClaimNext("qcron", time.Now(), nil)
+	c, _ := a.ClaimNext("qcron", time.Now(), nil)
 	a.Complete(c.ID, StatusSucceeded, "done", "", "", time.Time{})
 
-	// Same minute cron enqueue from node-B must still dedup!
-	jB, dupB := b.Enqueue(&Job{Queue: "qcron", Handler: "cron/h", UniqueKey: uKey})
-	if !dupB || jB.ID != jA.ID {
-		t.Fatalf("second cron enqueue in same minute should dedup to %s, got dup=%v id=%s", jA.ID, dupB, jB.ID)
+	// Node B may enqueue the same key once the previous job is terminal.
+	jB, errB := b.Enqueue(&Job{Queue: "qcron", Handler: "cron/h", UniqueKey: uKey})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	if jB.Duplicate || jB.ID == jA.ID {
+		t.Fatalf("terminal cron should release active dedup window for %s, got dup=%v id=%s", jA.ID, jB.Duplicate, jB.ID)
 	}
 }
 
@@ -141,7 +147,7 @@ func TestRedisSafeCrashRecoveryRespectsLiveLease(t *testing.T) {
 
 	a.EnsureQueue(QueueConfig{Name: "qrec", Concurrency: 1, TimeoutSec: 60})
 	j, _ := a.Enqueue(&Job{Queue: "qrec", Handler: "long_job"})
-	claimed := a.ClaimNext("qrec", time.Now(), nil)
+	claimed, _ := a.ClaimNext("qrec", time.Now(), nil)
 	if claimed == nil || claimed.ID != j.ID {
 		t.Fatalf("expected claim %s", j.ID)
 	}
@@ -156,7 +162,7 @@ func TestRedisSafeCrashRecoveryRespectsLiveLease(t *testing.T) {
 	if n := b.RecoverStaleRunningJobs(); n != 1 {
 		t.Fatalf("expected 1 orphaned job recovered after lease expiry, got %d", n)
 	}
-	reclaimed := b.ClaimNext("qrec", time.Now(), nil)
+	reclaimed, _ := b.ClaimNext("qrec", time.Now(), nil)
 	if reclaimed == nil || reclaimed.ID != j.ID {
 		t.Fatalf("expected node-B to reclaim %s, got %+v", j.ID, reclaimed)
 	}
@@ -197,7 +203,7 @@ func TestRedisHighThroughputMultiNode(t *testing.T) {
 	worker := func(name string, st *RedisStore) {
 		defer wg.Done()
 		for {
-			j := st.ClaimNext("qfast", time.Now(), nil)
+			j, _ := st.ClaimNext("qfast", time.Now(), nil)
 			if j == nil {
 				return
 			}
@@ -251,22 +257,22 @@ func TestRedisMultiNodeGlobalConcurrencyCap(t *testing.T) {
 	}
 
 	now := time.Now()
-	j1 := a.ClaimNext("qcap", now, nil)
-	j2 := b.ClaimNext("qcap", now, nil)
+	j1, _ := a.ClaimNext("qcap", now, nil)
+	j2, _ := b.ClaimNext("qcap", now, nil)
 	if j1 == nil || j2 == nil {
 		t.Fatalf("expected first 2 claims across node A and B to succeed, got j1=%v j2=%v", j1, j2)
 	}
 	// Cluster cap (2) is now saturated: neither node A nor node B may claim a 3rd job.
-	if j3 := a.ClaimNext("qcap", now, nil); j3 != nil {
+	if j3, _ := a.ClaimNext("qcap", now, nil); j3 != nil {
 		t.Fatalf("expected node A blocked by GlobalConcurrency=2, got %s", j3.ID)
 	}
-	if j3 := b.ClaimNext("qcap", now, nil); j3 != nil {
+	if j3, _ := b.ClaimNext("qcap", now, nil); j3 != nil {
 		t.Fatalf("expected node B blocked by GlobalConcurrency=2, got %s", j3.ID)
 	}
 
 	// Completing j1 frees one cluster slot.
 	a.Complete(j1.ID, StatusSucceeded, "ok", "", "", time.Time{})
-	j3 := b.ClaimNext("qcap", now, nil)
+	j3, _ := b.ClaimNext("qcap", now, nil)
 	if j3 == nil {
 		t.Fatal("expected node B to claim 3rd job after j1 completed")
 	}

@@ -7,7 +7,7 @@
 > Single-binary Go async job queue & Cron scheduler for PHP, HTTP & script workers — zero Swoole, optional zero Redis (`file` / `mysql` / `redis`), PGID process-group timeout kill, deduplication, partition serialization & retry backoff.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-amber.svg)](./LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8.svg)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.26.0%2B-00ADD8.svg)](https://go.dev/)
 
 - **官网与在线文档**：https://plinth-lab.com/
 - **全栈实机后台演示**：https://demo.plinth-lab.com/
@@ -23,7 +23,7 @@
 - **开箱零外部依赖**：默认 `-driver=file` 单二进制直接启动；集群/生产环境可无缝切换 `mysql` 或 `redis` 存储驱动（内置分布式 Lua 锁与租约崩溃自动回收）。
 - **进程组（`PGID`）级超时强杀**：任务超时或终止时自动连带清理子进程树，彻底杜绝 PHP/Shell 孤儿进程。
 - **生产级防重与保序原语**：原生支持 `unique_key` 幂等防重、`partition_key` 同租户/同业务严格串行且跨分区并行、`delay_sec` 延迟投递、以及自定义 `retry_delays` 退避重试。
-- **框架无关的多执行器**：支持 `php-cli`（可配置 `php_entry` 与 `php_command`，兼容 Laravel `artisan`、ThinkPHP `think`、Symfony `bin/console` 或任意 PHP 脚本）、`http`（带 `X-Taskd-Token` 签名的 POST 回调）、`shell` 以及多步编排 `pipeline`。
+- **框架无关的多执行器**：支持 `php-cli`（可配置 `php_entry` 与 `php_command`，兼容 Laravel `artisan`、ThinkPHP `think`、Symfony `bin/console` 或任意 PHP 脚本）、`http`（带 `X-Taskd-Token` 认证头的 POST 回调）、`shell` 以及多步编排 `pipeline`。
 - **简洁 REST API**：可与 **磐台 DeckCore** 任务中心 UI 及 `TaskdClient` PHP SDK 直接对接，也可被任意语言通过 HTTP JSON 调用。
 
 ---
@@ -75,6 +75,64 @@ curl -X POST http://127.0.0.1:8090/api/jobs \
 
 - **版本与永久买断定价**：https://plinth-lab.com/pricing
 - **全栈实机演示**：https://demo.plinth-lab.com/
+
+
+## 认证与构建要求
+
+构建要求 **Go 1.26.0 或更高版本**，与 `go.mod` 一致。当前依赖组合尚未验证旧版工具链，暂不下调最低版本。
+
+通过 `-token YOUR_SECRET` 或 JSON 配置 `"token": "YOUR_SECRET"` 设置共享密钥。API 请求及 HTTP 回调使用 **`X-Taskd-Token` 认证头**，不是密码学签名。为兼容旧配置，`strict_auth` 默认 `false`：非回环地址且 token 为空时记录醒目的 `SECURITY WARNING` 并继续启动。设置 `-strict-auth` 或 JSON `"strict_auth": true` 后，此情况会拒绝启动；显式命令行 `-strict-auth=true/false` 优先于配置。建议生产环境启用严格模式并配置非空白 token。远程访问请使用 HTTPS 或可信 TLS 反向代理。
+
+Dashboard 输入 token 后点击“保存并刷新”，凭据只在当前标签页的 `sessionStorage` 中保存；“清除凭据”可移除。鉴权失败和请求错误会显示在表格上方。`/api/health` 保持公开，供健康检查使用。
+
+## 公开协议与可靠性约定
+
+所有原有 HTTP 路由、请求字段及成功响应保持兼容。`POST /api/jobs` 成功仍返回 HTTP 200：`{"ok":true,"job":{...},"duplicate":false}`；命中活跃任务时返回其原 job，`duplicate` 为 `true`。存储写入失败返回 HTTP 503：`{"ok":false,"error":"..."}`，客户端应按错误处理，不能视为入队成功。`GET /api/jobs?queue=serial_default&status=dead&limit=100` 支持筛选；`limit` 默认 100，最大 5000。
+
+### php-cli 参数协议
+
+调用参数按独立 argv 传递，不经过 shell 拼接：
+
+```text
+<php_bin> <php_entry> [<php_command>] <handler> --args-base64=<base64(JSON(args))> --job-id=<job.ID>
+```
+
+`php_entry` 默认 `artisan`；`php_command` 为空时省略；工作目录为 `php_work_dir`。`args` 未传时编码 JSON 空数组 `[]`，使用标准 Base64 编码 UTF-8 JSON。PHP 入口应读取 `--args-base64`，先 Base64 解码再 JSON 解码，使用 `--job-id` 关联执行日志。退出码 0 表示成功，64 表示不可重试的业务错误，其余非零退出码按重试预算处理。上述参数名、顺序和编码保持兼容。
+
+### 防重窗口与任务终态
+
+`unique_key` 仅在**同一 queue 的 pending/running 活跃态**防重；它不是永久幂等记录。任务进入 `succeeded` 或 `dead` 后，同一个 key 可再次入队。外部副作用仍需由 handler 自行保证业务幂等。Redis 的内部 `cron:` key 也遵守活跃态窗口。
+
+首次认领令 `attempts` 加 1；`max_retries` 表示首次执行之后可重试的次数，`retry_delays` 控制等待秒数。预算耗尽或不可重试错误进入终态 `dead`；旧数据中的 `failed` 仍可读取。`POST /api/jobs/<id>/retry` 可手动回到 pending。SIGTERM/SIGINT 先停止调度，给运行中任务 10 秒宽限；宽限后被停机取消的任务恢复 pending 并归还本次 attempt，不误推 dead。崩溃恢复及强制终止仍可能导致重复执行，handler 应支持幂等。
+
+查询 `GET /api/jobs/job_example` 的终态响应示例（可选字段仅在存在时出现；时间格式为 RFC3339）：
+
+```json
+{
+  "ok": true,
+  "job": {
+    "id": "job_example",
+    "queue": "serial_default",
+    "executor": "php-cli",
+    "handler": "Export/run",
+    "args": [42],
+    "unique_key": "export:42",
+    "status": "dead",
+    "attempts": 2,
+    "max_retries": 1,
+    "retry_delays": [10],
+    "run_at": "2026-12-09T10:00:10+08:00",
+    "created_at": "2026-12-09T10:00:00+08:00",
+    "started_at": "2026-12-09T10:00:10+08:00",
+    "finished_at": "2026-12-09T10:00:11+08:00",
+    "duration_ms": 1000,
+    "stderr": "export failed",
+    "error": "exit status 1"
+  }
+}
+```
+
+列表响应为 `{"ok":true,"jobs":[...上述 job 对象...]}`。执行日志的 stdout/stderr 各保留前 32 KiB；HTTP 响应保留前 64 KiB，同时验证剩余响应已完整读取，断开或超时不会记为成功。
 
 ## License
 

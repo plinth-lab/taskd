@@ -11,19 +11,20 @@ var ErrLeaseLost = errors.New("job execution lease lost")
 
 // Store is the persistence contract implemented by FileStore, MySQLStore, and RedisStore.
 type Store interface {
-	EnsureQueue(cfg QueueConfig)
+	EnsureQueue(cfg QueueConfig) error
 	SetQueuePaused(name string, paused bool) error
 	ListQueues() []QueueStats
 	GetQueue(name string) (QueueConfig, bool)
 
-	UpsertCron(spec CronSpec)
-	DeleteCron(id string)
+	UpsertCron(spec CronSpec) error
+	DeleteCron(id string) error
 	ListCrons() []CronSpec
 	GetCron(id string) (CronSpec, bool)
 
-	Enqueue(job *Job) (*Job, bool)
-	ClaimNext(queue string, now time.Time, activePartitions map[string]bool) *Job
-	Complete(id string, status JobStatus, stdout, stderr, errMsg string, nextRunAt time.Time)
+	Enqueue(job *Job) (*Job, error)
+	ClaimNext(queue string, now time.Time, activePartitions map[string]bool) (*Job, error)
+	Complete(id string, status JobStatus, stdout, stderr, errMsg string, nextRunAt time.Time) error
+	Interrupt(id string) error
 	RetryNow(id string) (*Job, error)
 	GetJob(id string) (*Job, bool)
 	ListJobs(queue string, status JobStatus, limit int) []*Job

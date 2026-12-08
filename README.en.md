@@ -7,7 +7,7 @@
 > Zero Swoole, optional zero Redis (`file` / `mysql` / `redis` storage drivers), process-group timeout killing, `unique_key` deduplication, `partition_key` per-tenant serialization, backoff retries, and multi-step pipelines.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-amber.svg)](./LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8.svg)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.26.0%2B-00ADD8.svg)](https://go.dev/)
 
 - **Website & Docs**: https://plinth-lab.com/
 - **Full-Stack Admin Framework**: https://demo.plinth-lab.com/
@@ -75,6 +75,64 @@ Pair `taskd` with **Plinth DeckCore** for a visual Task Center UI, one-click ret
 
 - **Pricing & Live Demo**: https://plinth-lab.com/pricing
 - **Live Admin Sandbox**: https://demo.plinth-lab.com/
+
+
+## Authentication and build requirements
+
+Build with **Go 1.26.0 or newer**, matching `go.mod`. Older toolchains are not a verified target for the current dependency set.
+
+Set `-token YOUR_SECRET` or `"token": "YOUR_SECRET"` in the JSON configuration. API clients and HTTP callback receivers use the **`X-Taskd-Token` authentication header**, a shared secret, not a cryptographic signature. For backward compatibility, `strict_auth` defaults to `false`: a non-loopback listener without a token emits a prominent `SECURITY WARNING` and continues starting. Set `-strict-auth` or `"strict_auth": true` to reject that configuration. An explicit `-strict-auth=true/false` overrides the config value. Enable strict mode and a non-blank token in production. Use HTTPS or a trusted TLS reverse proxy for remote access.
+
+In the Dashboard, enter the token and choose **保存并刷新**. It is retained in `sessionStorage` for the current tab; **清除凭据** removes it. Authentication and request failures appear above the tables. `/api/health` remains public for health checks.
+
+## Public protocol and reliability contract
+
+Existing HTTP routes, request fields and successful responses remain compatible. `POST /api/jobs` still returns HTTP 200 with `{"ok":true,"job":{...},"duplicate":false}`. Active duplicates return the existing job with `duplicate:true`. A storage write failure returns HTTP 503 with `{"ok":false,"error":"..."}` and must not be treated as accepted work. `GET /api/jobs?queue=serial_default&status=dead&limit=100` supports filtering; the default limit is 100 and its maximum is 5000.
+
+### php-cli arguments
+
+Arguments are passed as separate argv entries without shell interpolation:
+
+```text
+<php_bin> <php_entry> [<php_command>] <handler> --args-base64=<base64(JSON(args))> --job-id=<job.ID>
+```
+
+`php_entry` defaults to `artisan`; an empty `php_command` is omitted. The working directory is `php_work_dir`. Missing args encode as the JSON empty array `[]`, using standard Base64 over UTF-8 JSON. The PHP entrypoint should Base64-decode then JSON-decode `--args-base64`, and use `--job-id` to correlate logs. Exit code 0 means success; 64 means a non-retryable business failure; other nonzero exits use the configured retry budget. Argument names, ordering and encoding remain compatible.
+
+### Deduplication window and terminal jobs
+
+`unique_key` deduplicates only **pending/running jobs in the same queue**. It is not a permanent idempotency record: after a job reaches `succeeded` or `dead`, the same key may be enqueued again. Handlers must enforce business idempotency for external side effects. Redis internal `cron:` keys follow the same active-state window.
+
+Claiming increments `attempts`; `max_retries` counts retries after the initial attempt, and `retry_delays` specifies delays in seconds. Exhausted retries or a non-retryable error result in terminal `dead`; legacy `failed` records remain readable. `POST /api/jobs/<id>/retry` manually returns a job to pending. SIGTERM/SIGINT stops dispatch first and allows 10 seconds for running jobs to finish. Jobs cancelled after that grace period return to pending with the interrupted attempt refunded, rather than becoming dead. Crashes and forced termination can still result in repeated execution; handlers should be idempotent.
+
+Example terminal response from `GET /api/jobs/job_example` (optional fields appear when present; timestamps use RFC3339):
+
+```json
+{
+  "ok": true,
+  "job": {
+    "id": "job_example",
+    "queue": "serial_default",
+    "executor": "php-cli",
+    "handler": "Export/run",
+    "args": [42],
+    "unique_key": "export:42",
+    "status": "dead",
+    "attempts": 2,
+    "max_retries": 1,
+    "retry_delays": [10],
+    "run_at": "2026-12-09T10:00:10+08:00",
+    "created_at": "2026-12-09T10:00:00+08:00",
+    "started_at": "2026-12-09T10:00:10+08:00",
+    "finished_at": "2026-12-09T10:00:11+08:00",
+    "duration_ms": 1000,
+    "stderr": "export failed",
+    "error": "exit status 1"
+  }
+}
+```
+
+List responses use `{"ok":true,"jobs":[...job objects...]}`. Command stdout and stderr each retain their first 32 KiB. HTTP responses retain their first 64 KiB while verifying the remainder was read completely; truncated or timed-out responses never count as success.
 
 ## License
 

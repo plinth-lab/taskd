@@ -98,15 +98,15 @@ func NewRedisStoreWithNodeID(addr, password string, db int, prefix string, maxJo
 	return s, nil
 }
 
-func (s *RedisStore) k(part string) string               { return s.prefix + ":" + part }
-func (s *RedisStore) readyKey(queue string) string       { return s.k("ready:" + queue) }
-func (s *RedisStore) partKey(queue string) string        { return s.k("part:" + queue) }
-func (s *RedisStore) uniqKey(queue, uKey string) string  { return s.k("uniq:" + queue + ":" + uKey) }
-func (s *RedisStore) runningKey() string                 { return s.k("running") }
+func (s *RedisStore) k(part string) string                { return s.prefix + ":" + part }
+func (s *RedisStore) readyKey(queue string) string        { return s.k("ready:" + queue) }
+func (s *RedisStore) partKey(queue string) string         { return s.k("part:" + queue) }
+func (s *RedisStore) uniqKey(queue, uKey string) string   { return s.k("uniq:" + queue + ":" + uKey) }
+func (s *RedisStore) runningKey() string                  { return s.k("running") }
 func (s *RedisStore) queueRunningKey(queue string) string { return s.k("qrunning:" + queue) }
-func (s *RedisStore) leaseKey(jobID string) string       { return s.k("lease:" + jobID) }
-func (s *RedisStore) NodeID() string                     { return s.nodeID }
-func (s *RedisStore) Close() error                       { return s.rdb.Close() }
+func (s *RedisStore) leaseKey(jobID string) string        { return s.k("lease:" + jobID) }
+func (s *RedisStore) NodeID() string                      { return s.nodeID }
+func (s *RedisStore) Close() error                        { return s.rdb.Close() }
 
 // syncLegacyIndexes ensures any pre-existing pending/running jobs from older taskd versions
 // are indexed in the O(log N) ready ZSET and running Set on startup.
@@ -138,7 +138,7 @@ func (s *RedisStore) syncLegacyIndexes() {
 }
 
 // withDistributedLock acquires a short-lived scoped Redis lock across all taskd nodes before running fn.
-func (s *RedisStore) withDistributedLock(ctx context.Context, scope string, fn func()) {
+func (s *RedisStore) withDistributedLock(ctx context.Context, scope string, fn func()) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -151,11 +151,21 @@ func (s *RedisStore) withDistributedLock(ctx context.Context, scope string, fn f
 
 	for time.Now().Before(deadline) {
 		ok, err := s.rdb.SetNX(ctx, lockKey, token, distLockTTL).Result()
-		if err == nil && ok {
+		if err != nil {
+			return err
+		}
+		if ok {
 			acquired = true
 			break
 		}
-		time.Sleep(5 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	if !acquired {
+		return fmt.Errorf("redis lock %s acquisition timed out", scope)
 	}
 	if acquired {
 		defer func() {
@@ -163,6 +173,7 @@ func (s *RedisStore) withDistributedLock(ctx context.Context, scope string, fn f
 		}()
 	}
 	fn()
+	return nil
 }
 
 // AcquireCronLeader tries to acquire or renew the cluster-wide cron leader lock for ttl.
@@ -211,6 +222,9 @@ func (s *RedisStore) RecoverStaleRunningJobs() int {
 			}
 			raw, err := s.rdb.HGet(ctx, s.k("jobs"), id).Result()
 			if err != nil {
+				if err != redis.Nil {
+					continue
+				}
 				_ = s.rdb.SRem(ctx, s.runningKey(), id).Err()
 				continue
 			}
@@ -234,15 +248,16 @@ func (s *RedisStore) RecoverStaleRunningJobs() int {
 					pipe.HDel(ctx, s.partKey(j.Queue), j.PartitionKey)
 				}
 				pipe.ZAdd(ctx, s.readyKey(j.Queue), redis.Z{Score: float64(j.RunAt.UnixMilli()), Member: id})
-				_, _ = pipe.Exec(ctx)
-				recovered++
+				if _, err := pipe.Exec(ctx); err == nil {
+					recovered++
+				}
 			}
 		}
 	})
 	return recovered
 }
 
-func (s *RedisStore) EnsureQueue(cfg QueueConfig) {
+func (s *RedisStore) EnsureQueue(cfg QueueConfig) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cfg.Concurrency <= 0 {
@@ -257,10 +272,14 @@ func (s *RedisStore) EnsureQueue(cfg QueueConfig) {
 		if json.Unmarshal([]byte(raw), &existing) == nil {
 			cfg.Paused = existing.Paused
 		}
+	} else if err != redis.Nil {
+		return err
 	}
-	if b, err := json.Marshal(cfg); err == nil {
-		_ = s.rdb.HSet(ctx, s.k("queues"), cfg.Name, b).Err()
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		return err
 	}
+	return s.rdb.HSet(ctx, s.k("queues"), cfg.Name, b).Err()
 }
 
 func (s *RedisStore) SetQueuePaused(name string, paused bool) error {
@@ -337,14 +356,16 @@ func (s *RedisStore) ListQueues() []QueueStats {
 	return out
 }
 
-func (s *RedisStore) UpsertCron(spec CronSpec) {
-	if b, err := json.Marshal(spec); err == nil {
-		_ = s.rdb.HSet(context.Background(), s.k("crons"), spec.ID, b).Err()
+func (s *RedisStore) UpsertCron(spec CronSpec) error {
+	b, err := json.Marshal(spec)
+	if err != nil {
+		return err
 	}
+	return s.rdb.HSet(context.Background(), s.k("crons"), spec.ID, b).Err()
 }
 
-func (s *RedisStore) DeleteCron(id string) {
-	_ = s.rdb.HDel(context.Background(), s.k("crons"), id).Err()
+func (s *RedisStore) DeleteCron(id string) error {
+	return s.rdb.HDel(context.Background(), s.k("crons"), id).Err()
 }
 
 func (s *RedisStore) ListCrons() []CronSpec {
@@ -375,37 +396,53 @@ func (s *RedisStore) GetCron(id string) (CronSpec, bool) {
 	return c, true
 }
 
-func (s *RedisStore) Enqueue(job *Job) (*Job, bool) {
+func (s *RedisStore) Enqueue(job *Job) (*Job, error) {
 	ctx := context.Background()
 	if job.Queue == "" {
 		job.Queue = "serial_default"
 	}
 	var (
-		out *Job
-		dup bool
+		out    *Job
+		retErr error
 	)
-	s.withDistributedLock(ctx, "q:"+job.Queue, func() {
-		if _, ok := s.GetQueue(job.Queue); !ok {
-			if b, err := json.Marshal(QueueConfig{Name: job.Queue, Concurrency: 1, TimeoutSec: 300}); err == nil {
-				_ = s.rdb.HSet(ctx, s.k("queues"), job.Queue, b).Err()
+	lockErr := s.withDistributedLock(ctx, "q:"+job.Queue, func() {
+		if raw, err := s.rdb.HGet(ctx, s.k("queues"), job.Queue).Result(); err == redis.Nil {
+			b, _ := json.Marshal(QueueConfig{Name: job.Queue, Concurrency: 1, TimeoutSec: 300})
+			if retErr = s.rdb.HSet(ctx, s.k("queues"), job.Queue, b).Err(); retErr != nil {
+				return
 			}
+		} else if err != nil {
+			retErr = err
+			return
+		} else {
+			_ = raw
 		}
 		if job.UniqueKey != "" {
-			uKey := s.uniqKey(job.Queue, job.UniqueKey)
-			if existingID, err := s.rdb.Get(ctx, uKey).Result(); err == nil && existingID != "" {
-				if raw, err := s.rdb.HGet(ctx, s.k("jobs"), existingID).Result(); err == nil {
-					var existing Job
-					isCronKey := strings.HasPrefix(job.UniqueKey, "cron:")
-					if json.Unmarshal([]byte(raw), &existing) == nil &&
-						(existing.Status == StatusPending || existing.Status == StatusRunning || isCronKey) {
-						out = &existing
-						dup = true
-						return
-					}
+			existingID, err := s.rdb.Get(ctx, s.uniqKey(job.Queue, job.UniqueKey)).Result()
+			if err != nil && err != redis.Nil {
+				retErr = err
+				return
+			}
+			if err == nil {
+				raw, err := s.rdb.HGet(ctx, s.k("jobs"), existingID).Result()
+				if err != nil && err != redis.Nil {
+					retErr = err
+					return
+				}
+				var existing Job
+				if err == nil && json.Unmarshal([]byte(raw), &existing) == nil &&
+					(existing.Status == StatusPending || existing.Status == StatusRunning) {
+					existing.Duplicate = true
+					out = &existing
+					return
 				}
 			}
 		}
-		seq, _ := s.rdb.Incr(ctx, s.k("seq")).Result()
+		seq, err := s.rdb.Incr(ctx, s.k("seq")).Result()
+		if err != nil {
+			retErr = err
+			return
+		}
 		now := time.Now()
 		if job.ID == "" {
 			job.ID = fmt.Sprintf("job_%d_%d", now.UnixMilli(), seq)
@@ -421,8 +458,12 @@ func (s *RedisStore) Enqueue(job *Job) (*Job, bool) {
 		if len(job.RetryDelays) > 0 && job.MaxRetries == 0 {
 			job.MaxRetries = len(job.RetryDelays)
 		}
-		b, _ := json.Marshal(job)
-		pipe := s.rdb.Pipeline()
+		b, err := json.Marshal(job)
+		if err != nil {
+			retErr = err
+			return
+		}
+		pipe := s.rdb.TxPipeline()
 		pipe.HSet(ctx, s.k("jobs"), job.ID, b)
 		pipe.RPush(ctx, s.k("order"), job.ID)
 		pipe.ZAdd(ctx, s.readyKey(job.Queue), redis.Z{Score: float64(job.RunAt.UnixMilli()), Member: job.ID})
@@ -433,12 +474,17 @@ func (s *RedisStore) Enqueue(job *Job) (*Job, bool) {
 			}
 			pipe.Set(ctx, s.uniqKey(job.Queue, job.UniqueKey), job.ID, ttl)
 		}
-		_, _ = pipe.Exec(ctx)
+		if _, retErr = pipe.Exec(ctx); retErr != nil {
+			return
+		}
 		s.pruneLocked(ctx)
 		cp := *job
 		out = &cp
 	})
-	return out, dup
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	return out, retErr
 }
 
 func (s *RedisStore) pruneLocked(ctx context.Context) {
@@ -456,6 +502,11 @@ func (s *RedisStore) pruneLocked(ctx context.Context) {
 			break
 		}
 		raw, err := s.rdb.HGet(ctx, s.k("jobs"), oldID).Result()
+		if err != nil && err != redis.Nil {
+			// A transient read failure is not evidence that this job can be deleted.
+			_ = s.rdb.LPush(ctx, s.k("order"), oldID).Err()
+			break
+		}
 		if err == nil {
 			var j Job
 			if json.Unmarshal([]byte(raw), &j) == nil && (j.Status == StatusPending || j.Status == StatusRunning) {
@@ -467,10 +518,11 @@ func (s *RedisStore) pruneLocked(ctx context.Context) {
 	}
 }
 
-func (s *RedisStore) ClaimNext(queue string, now time.Time, activePartitions map[string]bool) *Job {
+func (s *RedisStore) ClaimNext(queue string, now time.Time, activePartitions map[string]bool) (*Job, error) {
 	ctx := context.Background()
 	var claimed *Job
-	s.withDistributedLock(ctx, "q:"+queue, func() {
+	var retErr error
+	lockErr := s.withDistributedLock(ctx, "q:"+queue, func() {
 		q, ok := s.GetQueue(queue)
 		if !ok || q.Paused {
 			return
@@ -479,10 +531,17 @@ func (s *RedisStore) ClaimNext(queue string, now time.Time, activePartitions map
 		if q.GlobalConcurrency > 0 {
 			qRunKey := s.queueRunningKey(queue)
 			runIDs, err := s.rdb.SMembers(ctx, qRunKey).Result()
-			if err == nil && len(runIDs) >= q.GlobalConcurrency {
+			if err != nil {
+				retErr = err
+				return
+			}
+			if len(runIDs) >= q.GlobalConcurrency {
 				active := 0
 				for _, rid := range runIDs {
-					if exists, err := s.rdb.Exists(ctx, s.leaseKey(rid)).Result(); err == nil && exists > 0 {
+					if exists, err := s.rdb.Exists(ctx, s.leaseKey(rid)).Result(); err != nil {
+						retErr = err
+						return
+					} else if exists > 0 {
 						active++
 					} else {
 						_ = s.rdb.SRem(ctx, qRunKey, rid).Err()
@@ -502,10 +561,12 @@ func (s *RedisStore) ClaimNext(queue string, now time.Time, activePartitions map
 			Count:  64,
 		}).Result()
 		if err != nil || len(ids) == 0 {
+			retErr = err
 			return
 		}
 		raws, err := s.rdb.HMGet(ctx, s.k("jobs"), ids...).Result()
 		if err != nil {
+			retErr = err
 			return
 		}
 		for idx, id := range ids {
@@ -532,10 +593,16 @@ func (s *RedisStore) ClaimNext(queue string, now time.Time, activePartitions map
 					continue
 				}
 				if holderID, err := s.rdb.HGet(ctx, s.partKey(queue), j.PartitionKey).Result(); err == nil && holderID != "" {
-					if exists, err := s.rdb.Exists(ctx, s.leaseKey(holderID)).Result(); err == nil && exists > 0 {
+					if exists, err := s.rdb.Exists(ctx, s.leaseKey(holderID)).Result(); err != nil {
+						retErr = err
+						return
+					} else if exists > 0 {
 						continue
 					}
 					_ = s.rdb.HDel(ctx, s.partKey(queue), j.PartitionKey).Err()
+				} else if err != nil && err != redis.Nil {
+					retErr = err
+					return
 				}
 			}
 			j.Status = StatusRunning
@@ -543,7 +610,7 @@ func (s *RedisStore) ClaimNext(queue string, now time.Time, activePartitions map
 			j.StartedAt = now
 			j.Error = ""
 			b, _ := json.Marshal(&j)
-			pipe := s.rdb.Pipeline()
+			pipe := s.rdb.TxPipeline()
 			pipe.ZRem(ctx, s.readyKey(queue), id)
 			pipe.HSet(ctx, s.k("jobs"), id, b)
 			pipe.SAdd(ctx, s.runningKey(), id)
@@ -552,31 +619,57 @@ func (s *RedisStore) ClaimNext(queue string, now time.Time, activePartitions map
 				pipe.HSet(ctx, s.partKey(queue), j.PartitionKey, id)
 			}
 			pipe.Set(ctx, s.leaseKey(id), s.nodeID, defaultJobLeaseTTL)
-			_, _ = pipe.Exec(ctx)
+			if _, retErr = pipe.Exec(ctx); retErr != nil {
+				return
+			}
 			claimed = &j
 			return
 		}
 	})
-	return claimed
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	return claimed, retErr
 }
 
-func (s *RedisStore) Complete(id string, status JobStatus, stdout, stderr, errMsg string, nextRunAt time.Time) {
+func (s *RedisStore) Complete(id string, status JobStatus, stdout, stderr, errMsg string, nextRunAt time.Time) error {
+	return s.finish(id, status, stdout, stderr, errMsg, nextRunAt, false)
+}
+
+// Interrupt releases a shutdown claim while preserving its retry budget.
+func (s *RedisStore) Interrupt(id string) error {
+	return s.finish(id, StatusPending, "", "", "", time.Time{}, true)
+}
+
+func (s *RedisStore) finish(id string, status JobStatus, stdout, stderr, errMsg string, nextRunAt time.Time, interrupt bool) error {
 	ctx := context.Background()
 	raw, err := s.rdb.HGet(ctx, s.k("jobs"), id).Result()
 	if err != nil {
-		return
+		return err
 	}
 	var peek Job
-	if json.Unmarshal([]byte(raw), &peek) != nil {
-		return
+	if err := json.Unmarshal([]byte(raw), &peek); err != nil {
+		return err
 	}
-	s.withDistributedLock(ctx, "q:"+peek.Queue, func() {
+	var retErr error
+	lockErr := s.withDistributedLock(ctx, "q:"+peek.Queue, func() {
 		raw, err := s.rdb.HGet(ctx, s.k("jobs"), id).Result()
 		if err != nil {
+			retErr = err
 			return
 		}
 		var j Job
-		if json.Unmarshal([]byte(raw), &j) != nil {
+		if err := json.Unmarshal([]byte(raw), &j); err != nil {
+			retErr = err
+			return
+		}
+		owner, err := s.rdb.Get(ctx, s.leaseKey(id)).Result()
+		if err != nil && err != redis.Nil {
+			retErr = err
+			return
+		}
+		if j.Status != StatusRunning || owner != s.nodeID {
+			retErr = ErrLeaseLost
 			return
 		}
 		now := time.Now()
@@ -591,8 +684,16 @@ func (s *RedisStore) Complete(id string, status JobStatus, stdout, stderr, errMs
 		if status == StatusPending && !nextRunAt.IsZero() {
 			j.RunAt = nextRunAt
 		}
+		if interrupt {
+			if j.Attempts > 0 {
+				j.Attempts--
+			}
+			j.StartedAt = time.Time{}
+			j.FinishedAt = time.Time{}
+			j.DurationMs = 0
+		}
 		b, _ := json.Marshal(&j)
-		pipe := s.rdb.Pipeline()
+		pipe := s.rdb.TxPipeline()
 		pipe.HSet(ctx, s.k("jobs"), id, b)
 		pipe.SRem(ctx, s.runningKey(), id)
 		pipe.SRem(ctx, s.queueRunningKey(j.Queue), id)
@@ -602,13 +703,16 @@ func (s *RedisStore) Complete(id string, status JobStatus, stdout, stderr, errMs
 		}
 		if status == StatusPending {
 			pipe.ZAdd(ctx, s.readyKey(j.Queue), redis.Z{Score: float64(j.RunAt.UnixMilli()), Member: id})
-		} else if j.UniqueKey != "" && !strings.HasPrefix(j.UniqueKey, "cron:") {
+		} else if j.UniqueKey != "" {
 			pipe.Del(ctx, s.uniqKey(j.Queue, j.UniqueKey))
 		}
-		_, _ = pipe.Exec(ctx)
+		_, retErr = pipe.Exec(ctx)
 	})
+	if lockErr != nil {
+		return lockErr
+	}
+	return retErr
 }
-
 func (s *RedisStore) RetryNow(id string) (*Job, error) {
 	ctx := context.Background()
 	raw, err := s.rdb.HGet(ctx, s.k("jobs"), id).Result()
@@ -623,7 +727,7 @@ func (s *RedisStore) RetryNow(id string) (*Job, error) {
 		out    *Job
 		retErr error
 	)
-	s.withDistributedLock(ctx, "q:"+peek.Queue, func() {
+	lockErr := s.withDistributedLock(ctx, "q:"+peek.Queue, func() {
 		raw, err := s.rdb.HGet(ctx, s.k("jobs"), id).Result()
 		if err != nil {
 			retErr = fmt.Errorf("job %q not found", id)
@@ -642,12 +746,17 @@ func (s *RedisStore) RetryNow(id string) (*Job, error) {
 		j.RunAt = time.Now()
 		j.Error = ""
 		b, _ := json.Marshal(&j)
-		pipe := s.rdb.Pipeline()
+		pipe := s.rdb.TxPipeline()
 		pipe.HSet(ctx, s.k("jobs"), id, b)
 		pipe.ZAdd(ctx, s.readyKey(j.Queue), redis.Z{Score: float64(j.RunAt.UnixMilli()), Member: id})
-		_, _ = pipe.Exec(ctx)
+		if _, retErr = pipe.Exec(ctx); retErr != nil {
+			return
+		}
 		out = &j
 	})
+	if lockErr != nil {
+		return nil, lockErr
+	}
 	return out, retErr
 }
 

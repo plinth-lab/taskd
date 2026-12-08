@@ -24,9 +24,9 @@ func (f *fakeClusterStore) RenewJobLease(jobID string, ttl time.Duration) error 
 	return f.renewFn(jobID, ttl)
 }
 func (f *fakeClusterStore) RecoverStaleRunningJobs() int { return 0 }
-func (f *fakeClusterStore) Complete(id string, status store.JobStatus, stdout, stderr, errMsg string, nextRunAt time.Time) {
+func (f *fakeClusterStore) Complete(id string, status store.JobStatus, stdout, stderr, errMsg string, nextRunAt time.Time) error {
 	f.completeCalls.Add(1)
-	f.FileStore.Complete(id, status, stdout, stderr, errMsg, nextRunAt)
+	return f.FileStore.Complete(id, status, stdout, stderr, errMsg, nextRunAt)
 }
 
 type blockingExec struct {
