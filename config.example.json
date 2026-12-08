@@ -1,0 +1,51 @@
+{
+  "addr": "127.0.0.1:8090",
+  "driver": "file",
+  "data_file": "data/taskd-state.json",
+  "mysql_dsn": "",
+  "table_prefix": "taskd_",
+  "redis_addr": "127.0.0.1:6379",
+  "redis_password": "",
+  "redis_db": 0,
+  "redis_prefix": "deckcore_taskd",
+  "token": "change-me-in-production",
+  "php_bin": "php",
+  "php_entry": "artisan",
+  "php_command": "task:exec",
+  "php_work_dir": "/var/www/your-app",
+  "http_base_url": "",
+  "queues": [
+    {
+      "name": "serial_default",
+      "concurrency": 1,
+      "timeout_sec": 300,
+      "description": "Strict serial queue (concurrency=1)"
+    },
+    {
+      "name": "parallel_default",
+      "concurrency": 2,
+      "timeout_sec": 300,
+      "description": "Medium-weight async jobs such as report exports"
+    },
+    {
+      "name": "parallel_fast",
+      "concurrency": 4,
+      "timeout_sec": 120,
+      "description": "Fast concurrent worker queue"
+    }
+  ],
+  "crons": [
+    {
+      "id": "export_cleanup_daily",
+      "name": "Clean expired export files",
+      "expr": "0 4 * * *",
+      "queue": "serial_default",
+      "executor": "php-cli",
+      "handler": "exports.cleanup",
+      "args": [7],
+      "timeout_sec": 60,
+      "retry_delays": [15, 60],
+      "enabled": true
+    }
+  ]
+}

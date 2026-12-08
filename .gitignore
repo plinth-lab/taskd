@@ -1,0 +1,8 @@
+bin/
+data/
+runtime/
+*.log
+*.pid
+config.local.json
+config.prod.json
+.DS_Store

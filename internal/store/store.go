@@ -1,0 +1,449 @@
+package store
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+)
+
+type JobStatus string
+
+const (
+	StatusPending   JobStatus = "pending"
+	StatusRunning   JobStatus = "running"
+	StatusSucceeded JobStatus = "succeeded"
+	StatusFailed    JobStatus = "failed"
+	StatusDead      JobStatus = "dead"
+)
+
+type QueueConfig struct {
+	Name              string `json:"name"`
+	Concurrency       int    `json:"concurrency"`                  // 1 = strict FIFO serial, >1 = per-node parallel worker pool
+	GlobalConcurrency int    `json:"global_concurrency,omitempty"` // optional cluster-wide running cap across all nodes (0 = unlimited)
+	TimeoutSec        int    `json:"timeout_sec"`
+	Paused            bool   `json:"paused"`
+	Description       string `json:"description,omitempty"`
+}
+
+type CronSpec struct {
+	ID           string    `json:"id"`
+	Name         string    `json:"name"`
+	Expr         string    `json:"expr"`
+	Queue        string    `json:"queue"`
+	Executor     string    `json:"executor"` // php-cli | http | shell
+	Handler      string    `json:"handler"`
+	Args         []any     `json:"args,omitempty"`
+	PartitionKey string    `json:"partition_key,omitempty"`
+	TimeoutSec   int       `json:"timeout_sec,omitempty"`
+	RetryDelays  []int     `json:"retry_delays,omitempty"`
+	Enabled      bool      `json:"enabled"`
+	LastRunAt    time.Time `json:"last_run_at,omitempty"`
+	NextRunAt    time.Time `json:"next_run_at,omitempty"`
+}
+
+type Job struct {
+	ID           string    `json:"id"`
+	Queue        string    `json:"queue"`
+	Executor     string    `json:"executor"` // php-cli | http | shell
+	Handler      string    `json:"handler"`
+	Args         []any     `json:"args,omitempty"`
+	UniqueKey    string    `json:"unique_key,omitempty"`
+	PartitionKey string    `json:"partition_key,omitempty"`
+	Status       JobStatus `json:"status"`
+	Attempts     int       `json:"attempts"`
+	MaxRetries   int       `json:"max_retries"`
+	RetryDelays  []int     `json:"retry_delays,omitempty"`
+	TimeoutSec   int       `json:"timeout_sec,omitempty"`
+	RunAt        time.Time `json:"run_at"`
+	CreatedAt    time.Time `json:"created_at"`
+	StartedAt    time.Time `json:"started_at,omitempty"`
+	FinishedAt   time.Time `json:"finished_at,omitempty"`
+	DurationMs   int64     `json:"duration_ms,omitempty"`
+	Stdout       string    `json:"stdout,omitempty"`
+	Stderr       string    `json:"stderr,omitempty"`
+	Error        string    `json:"error,omitempty"`
+}
+
+type QueueStats struct {
+	QueueConfig
+	Pending   int `json:"pending"`
+	Running   int `json:"running"`
+	Succeeded int `json:"succeeded"`
+	Dead      int `json:"dead"`
+}
+
+type snapshot struct {
+	Seq    int64                  `json:"seq"`
+	Queues map[string]QueueConfig `json:"queues"`
+	Crons  map[string]CronSpec    `json:"crons"`
+	Jobs   []*Job                 `json:"jobs"`
+}
+
+// FileStore is a crash-safe, zero-dependency persistent store backed by atomic JSON snapshots.
+// It is designed behind clean methods so MySQL/Redis backends can be swapped in seamlessly.
+type FileStore struct {
+	mu      sync.Mutex
+	path    string
+	maxJobs int
+	seq     int64
+	queues  map[string]QueueConfig
+	crons   map[string]CronSpec
+	jobs    map[string]*Job
+	order   []string // FIFO insertion order
+}
+
+func NewFileStore(path string, maxJobs int) (*FileStore, error) {
+	if maxJobs <= 0 {
+		maxJobs = 5000
+	}
+	s := &FileStore{
+		path:    path,
+		maxJobs: maxJobs,
+		queues:  make(map[string]QueueConfig),
+		crons:   make(map[string]CronSpec),
+		jobs:    make(map[string]*Job),
+	}
+	if path != "" {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return nil, err
+		}
+		if err := s.load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+func (s *FileStore) load() error {
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		return err
+	}
+	var snap snapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return err
+	}
+	s.seq = snap.Seq
+	if snap.Queues != nil {
+		s.queues = snap.Queues
+	}
+	if snap.Crons != nil {
+		s.crons = snap.Crons
+	}
+	for _, j := range snap.Jobs {
+		if j == nil {
+			continue
+		}
+		// Recover interrupted running jobs on restart back to pending.
+		if j.Status == StatusRunning {
+			j.Status = StatusPending
+		}
+		s.jobs[j.ID] = j
+		s.order = append(s.order, j.ID)
+	}
+	return nil
+}
+
+func (s *FileStore) persistLocked() {
+	if s.path == "" {
+		return
+	}
+	jobs := make([]*Job, 0, len(s.order))
+	for _, id := range s.order {
+		if j, ok := s.jobs[id]; ok {
+			jobs = append(jobs, j)
+		}
+	}
+	snap := snapshot{
+		Seq:    s.seq,
+		Queues: s.queues,
+		Crons:  s.crons,
+		Jobs:   jobs,
+	}
+	data, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err == nil {
+		_ = os.Rename(tmp, s.path)
+	}
+}
+
+func (s *FileStore) EnsureQueue(cfg QueueConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cfg.Concurrency <= 0 {
+		cfg.Concurrency = 1
+	}
+	if cfg.TimeoutSec <= 0 {
+		cfg.TimeoutSec = 300
+	}
+	if existing, ok := s.queues[cfg.Name]; ok {
+		cfg.Paused = existing.Paused
+	}
+	s.queues[cfg.Name] = cfg
+	s.persistLocked()
+}
+
+func (s *FileStore) SetQueuePaused(name string, paused bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q, ok := s.queues[name]
+	if !ok {
+		return fmt.Errorf("queue %q not found", name)
+	}
+	q.Paused = paused
+	s.queues[name] = q
+	s.persistLocked()
+	return nil
+}
+
+func (s *FileStore) ListQueues() []QueueStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]QueueStats, 0, len(s.queues))
+	for _, q := range s.queues {
+		st := QueueStats{QueueConfig: q}
+		for _, j := range s.jobs {
+			if j.Queue != q.Name {
+				continue
+			}
+			switch j.Status {
+			case StatusPending:
+				st.Pending++
+			case StatusRunning:
+				st.Running++
+			case StatusSucceeded:
+				st.Succeeded++
+			case StatusDead, StatusFailed:
+				st.Dead++
+			}
+		}
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func (s *FileStore) GetQueue(name string) (QueueConfig, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q, ok := s.queues[name]
+	return q, ok
+}
+
+func (s *FileStore) UpsertCron(spec CronSpec) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.crons[spec.ID] = spec
+	s.persistLocked()
+}
+
+func (s *FileStore) DeleteCron(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.crons, id)
+	s.persistLocked()
+}
+
+func (s *FileStore) ListCrons() []CronSpec {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]CronSpec, 0, len(s.crons))
+	for _, c := range s.crons {
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func (s *FileStore) GetCron(id string) (CronSpec, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.crons[id]
+	return c, ok
+}
+
+// Enqueue inserts a new job. If unique_key matches an existing pending/running job in the same queue,
+// returns the existing job with duplicate=true.
+func (s *FileStore) Enqueue(job *Job) (*Job, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if job.Queue == "" {
+		job.Queue = "serial_default"
+	}
+	if _, ok := s.queues[job.Queue]; !ok {
+		s.queues[job.Queue] = QueueConfig{Name: job.Queue, Concurrency: 1, TimeoutSec: 300}
+	}
+	if job.UniqueKey != "" {
+		for _, existing := range s.jobs {
+			if existing.Queue == job.Queue && existing.UniqueKey == job.UniqueKey &&
+				(existing.Status == StatusPending || existing.Status == StatusRunning) {
+				cp := *existing
+				return &cp, true
+			}
+		}
+	}
+	s.seq++
+	now := time.Now()
+	if job.ID == "" {
+		job.ID = fmt.Sprintf("job_%d_%d", now.UnixMilli(), s.seq)
+	}
+	if job.Executor == "" {
+		job.Executor = "php-cli"
+	}
+	if job.RunAt.IsZero() {
+		job.RunAt = now
+	}
+	job.CreatedAt = now
+	job.Status = StatusPending
+	if len(job.RetryDelays) > 0 && job.MaxRetries == 0 {
+		job.MaxRetries = len(job.RetryDelays)
+	}
+	stored := *job
+	s.jobs[stored.ID] = &stored
+	s.order = append(s.order, stored.ID)
+	s.pruneLocked()
+	s.persistLocked()
+	cp := stored
+	return &cp, false
+}
+
+func (s *FileStore) pruneLocked() {
+	if len(s.order) <= s.maxJobs {
+		return
+	}
+	kept := make([]string, 0, len(s.order))
+	dropBudget := len(s.order) - s.maxJobs
+	for _, id := range s.order {
+		j, ok := s.jobs[id]
+		if !ok {
+			continue
+		}
+		if dropBudget > 0 && (j.Status == StatusSucceeded || j.Status == StatusDead) {
+			delete(s.jobs, id)
+			dropBudget--
+			continue
+		}
+		kept = append(kept, id)
+	}
+	s.order = kept
+}
+
+// ClaimNext finds the earliest due pending job in queue whose partition_key is not currently active.
+func (s *FileStore) ClaimNext(queue string, now time.Time, activePartitions map[string]bool) *Job {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q, ok := s.queues[queue]
+	if !ok || q.Paused {
+		return nil
+	}
+	for _, id := range s.order {
+		j, ok := s.jobs[id]
+		if !ok || j.Queue != queue || j.Status != StatusPending {
+			continue
+		}
+		if j.RunAt.After(now) {
+			continue
+		}
+		if j.PartitionKey != "" && activePartitions[j.PartitionKey] {
+			continue
+		}
+		j.Status = StatusRunning
+		j.Attempts++
+		j.StartedAt = now
+		j.Error = ""
+		s.persistLocked()
+		cp := *j
+		return &cp
+	}
+	return nil
+}
+
+func (s *FileStore) Complete(id string, status JobStatus, stdout, stderr, errMsg string, nextRunAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, ok := s.jobs[id]
+	if !ok {
+		return
+	}
+	now := time.Now()
+	j.Status = status
+	j.Stdout = truncateStr(stdout, 32768)
+	j.Stderr = truncateStr(stderr, 32768)
+	j.Error = errMsg
+	j.FinishedAt = now
+	if !j.StartedAt.IsZero() {
+		j.DurationMs = now.Sub(j.StartedAt).Milliseconds()
+	}
+	if status == StatusPending && !nextRunAt.IsZero() {
+		j.RunAt = nextRunAt
+	}
+	s.persistLocked()
+}
+
+func (s *FileStore) RetryNow(id string) (*Job, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, ok := s.jobs[id]
+	if !ok {
+		return nil, fmt.Errorf("job %q not found", id)
+	}
+	if j.Status == StatusRunning {
+		return nil, fmt.Errorf("job %q is currently running", id)
+	}
+	j.Status = StatusPending
+	j.RunAt = time.Now()
+	j.Error = ""
+	s.persistLocked()
+	cp := *j
+	return &cp, nil
+}
+
+func (s *FileStore) GetJob(id string) (*Job, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, ok := s.jobs[id]
+	if !ok {
+		return nil, false
+	}
+	cp := *j
+	return &cp, true
+}
+
+func (s *FileStore) ListJobs(queue string, status JobStatus, limit int) []*Job {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if limit <= 0 {
+		limit = 100
+	}
+	out := make([]*Job, 0, limit)
+	for i := len(s.order) - 1; i >= 0 && len(out) < limit; i-- {
+		j, ok := s.jobs[s.order[i]]
+		if !ok {
+			continue
+		}
+		if queue != "" && j.Queue != queue {
+			continue
+		}
+		if status != "" && j.Status != status {
+			continue
+		}
+		cp := *j
+		out = append(out, &cp)
+	}
+	return out
+}
+
+func truncateStr(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "\n...[truncated]"
+}

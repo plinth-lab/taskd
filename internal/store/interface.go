@@ -1,0 +1,43 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+// ErrLeaseLost indicates that a distributed execution lease is no longer owned by this node.
+var ErrLeaseLost = errors.New("job execution lease lost")
+
+// Store is the persistence contract implemented by FileStore, MySQLStore, and RedisStore.
+type Store interface {
+	EnsureQueue(cfg QueueConfig)
+	SetQueuePaused(name string, paused bool) error
+	ListQueues() []QueueStats
+	GetQueue(name string) (QueueConfig, bool)
+
+	UpsertCron(spec CronSpec)
+	DeleteCron(id string)
+	ListCrons() []CronSpec
+	GetCron(id string) (CronSpec, bool)
+
+	Enqueue(job *Job) (*Job, bool)
+	ClaimNext(queue string, now time.Time, activePartitions map[string]bool) *Job
+	Complete(id string, status JobStatus, stdout, stderr, errMsg string, nextRunAt time.Time)
+	RetryNow(id string) (*Job, error)
+	GetJob(id string) (*Job, bool)
+	ListJobs(queue string, status JobStatus, limit int) []*Job
+	Close() error
+}
+
+// ClusterCoordinator is an optional interface implemented by distributed stores (e.g. RedisStore)
+// to support multi-node HA: cron leader election, job execution leases, and safe crash recovery.
+type ClusterCoordinator interface {
+	NodeID() string
+	AcquireCronLeader(ctx context.Context, ttl time.Duration) bool
+	RenewJobLease(jobID string, ttl time.Duration) error
+	RecoverStaleRunningJobs() int
+}
+
+// Close is a no-op for FileStore.
+func (s *FileStore) Close() error { return nil }
