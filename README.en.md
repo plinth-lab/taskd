@@ -239,6 +239,27 @@ php-cli and shell executors, including pipeline child steps, inherit `os.Environ
 
 MySQL startup checks `INFORMATION_SCHEMA` and adds three nullable TEXT columns to both job and cron tables. Old rows remain unrestricted. ALTER privileges are required; MySQL 5.7+ is supported. Upgrade all workers sharing storage before submitting targeted work: older workers ignore affinity, so mixed-version deployments cannot enforce placement.
 
+---
+
+## Declarative Schedule Bundles (`schedule_files` / `schedule_command`)
+
+For multi-module applications (such as PHP `modules/<module>/schedule.php` orchestrators exporting JSON via `Schedule::toJson()`), you do not have to inline every queue and cron into the main `config.json`:
+
+- **`schedule_files`** (`string[]`, or CLI `-schedule-file a.json,schedules/*.json`): loads one or more JSON schedule bundles or `filepath.Glob` patterns (relative paths resolve against the main config directory).
+- **`schedule_command`** (`string[]`, optional): executes an argv command in `php_work_dir` (with `php_env` overlaid, 30s timeout) and parses its stdout as a schedule JSON bundle (e.g. `["php", "bin/run", "schedules:export"]`).
+- **Merge precedence**: `schedule_files` → `schedule_command` → inline `queues` / `crons` in `config.json` (later entries override by `queue.name` or `cron.id`).
+- **Normalization & `stages` sugar**:
+  - Queues accept `mode: "serial"` (normalized to `concurrency: 1`) and default `timeout_sec` to `300`.
+  - Crons accept declarative `stages` (automatically compiled to `executor: "pipeline"`, `args: stages`, and default `partition_key: "cron:<id>"`), plus `target_regions` / `target_nodes` / `target_tags` (and singular aliases `target_region` / `target_node`).
+
+```json
+{
+  "php_work_dir": "/var/www/your-app",
+  "schedule_files": ["schedules/*.json"],
+  "schedule_command": ["php", "bin/run", "schedules:export"]
+}
+```
+
 ## License
 
 [MIT](./LICENSE) © 2026 Plinth Lab (磐石工坊)

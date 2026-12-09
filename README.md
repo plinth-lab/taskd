@@ -239,6 +239,64 @@ php-cli 与 shell（含 pipeline 子步骤）继承 `os.Environ()`，再由 `php
 
 MySQL 启动通过 `INFORMATION_SCHEMA` 检查 Job/Cron 表并增量添加三个可空 TEXT 列，旧数据视为无限制；需要相应 ALTER 权限，兼容 MySQL 5.7+。请先升级共享存储的全部 worker 再提交定向任务：旧版本 worker 不识别亲和性，混合版本期间无法保证定向执行。
 
+---
+
+## 声明式调度清单（`schedule_files` / `schedule_command`）
+
+对于多模块业务（例如 PHP 的 `modules/<module>/schedule.php` 编排器通过 `Schedule::toJson()` 导出的调度清单），不必把所有 `queues` 与 `crons` 全部塞进主 `config.json`，可直接通过外部清单文件或导出命令加载：
+
+- **`schedule_files`**（`string[]`，也可通过 `-schedule-file a.json,schedules/*.json` 传入）：支持单文件或 `filepath.Glob` 通配符（相对路径基于主配置文件所在目录解析）。
+- **`schedule_command`**（`string[]`，可选）：启动时在 `php_work_dir`（叠加 `php_env`）下执行指定命令，直接解析其 stdout 输出的 JSON 清单（例如 `["php", "bin/run", "schedules:export"]`），默认超时 30 秒。
+- **合并优先级**：`schedule_files` → `schedule_command` → 主 `config.json` 内的 `queues` / `crons`（同 `queue.name` 或同 `cron.id` 以后者覆盖前者）。
+- **便捷归一与语法糖**：
+  - 队列配置兼容 `mode: "serial"`（自动归一化为 `concurrency: 1`）与默认 `timeout_sec: 300`；
+  - Cron 项支持直接写 `stages` 二维数组（自动编译为 `executor: "pipeline"`、`args: stages`、默认 `partition_key: "cron:<id>"`），并兼容 `target_regions` / `target_nodes` / `target_tags`（及单数别名 `target_region` / `target_node`）。
+
+```json
+{
+  "php_work_dir": "/var/www/your-app",
+  "schedule_files": ["schedules/*.json"],
+  "schedule_command": ["php", "bin/run", "schedules:export"]
+}
+```
+
+单个外部调度清单（或 `Schedule::toJson()` 输出）示例：
+
+```json
+{
+  "description": "Production pipeline schedule",
+  "queues": [
+    { "name": "etl_base", "mode": "parallel", "concurrency": 4 },
+    { "name": "etl_serial", "mode": "serial" }
+  ],
+  "crons": [
+    {
+      "id": "hourly_etl_pipeline",
+      "name": "Hourly ETL",
+      "expr": "15 * * * *",
+      "queue": "etl_base",
+      "timeout_sec": 1800,
+      "retry_delays": [60, 180],
+      "target_regions": ["sg"],
+      "stages": [
+        [
+          {
+            "chain": [
+              { "executor": "php-cli", "handler": "AdRevenuePull", "args": ["--source=all"] },
+              { "executor": "php-cli", "handler": "AdIncomeRollup", "args": ["--today=1"] }
+            ]
+          },
+          { "executor": "php-cli", "handler": "PaymentAlloc", "args": ["--days=3"] }
+        ],
+        [
+          { "executor": "php-cli", "handler": "NowReport", "args": ["--today=1"] }
+        ]
+      ]
+    }
+  ]
+}
+```
+
 ## License
 
 [MIT](./LICENSE) © 2026 Plinth Lab (磐石工坊)

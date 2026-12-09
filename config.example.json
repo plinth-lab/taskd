@@ -18,6 +18,8 @@
   "php_command": "task:exec",
   "php_work_dir": "/var/www/your-app",
   "http_base_url": "",
+  "schedule_files": [],
+  "schedule_command": [],
   "queues": [
     {
       "name": "serial_default",
