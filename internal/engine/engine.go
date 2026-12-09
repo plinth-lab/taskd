@@ -24,6 +24,10 @@ import (
 )
 
 type Config struct {
+	Region              string
+	NodeID              string
+	Tags                []string
+	PHPEnv              map[string]string
 	PHPBin              string
 	PHPEntry            string // CLI entrypoint script (e.g. artisan, think, bin/console, bin/worker.php)
 	PHPCommand          string // optional sub-command before handler (e.g. task:exec)
@@ -49,24 +53,30 @@ type Executor interface {
 }
 
 type Engine struct {
-	store    store.Store
-	cfg      Config
-	executor Executor
+	startedAt time.Time
+	store     store.Store
+	cfg       Config
+	executor  Executor
 
-	mu               sync.Mutex
-	running          bool
-	cancel           context.CancelFunc
-	executionCtx     context.Context
-	executionCancel  context.CancelFunc
-	wg               sync.WaitGroup
-	queueWorkers     map[string]bool
-	activePartitions map[string]map[string]bool // queue -> partitionKey -> active
-	notifyCh         chan struct{}
-	lastCronMinute   int64
-	isCronLeader     bool
+	mu                   sync.Mutex
+	running              bool
+	cancel               context.CancelFunc
+	executionCtx         context.Context
+	executionCancel      context.CancelFunc
+	wg                   sync.WaitGroup
+	queueWorkers         map[string]bool
+	activePartitions     map[string]map[string]bool // queue -> partitionKey -> active
+	notifyCh             chan struct{}
+	lastTargetCronMinute int64
+	lastCronMinute       int64
+	isCronLeader         bool
 }
 
 func New(st store.Store, cfg Config, customExec Executor) *Engine {
+	cfg = copyNodeConfig(cfg)
+	if target, ok := st.(store.NodeConfigurer); ok {
+		target.SetNodeIdentity(store.NodeIdentity{NodeID: cfg.NodeID, Region: cfg.Region, Tags: cfg.Tags})
+	}
 	if cfg.PHPBin == "" {
 		cfg.PHPBin = "php"
 	}
@@ -82,6 +92,7 @@ func New(st store.Store, cfg Config, customExec Executor) *Engine {
 		customExec = &DefaultExecutor{cfg: cfg, client: &http.Client{Transport: transport, CheckRedirect: checkRedirect}}
 	}
 	return &Engine{
+		startedAt:        time.Now(),
 		store:            st,
 		cfg:              cfg,
 		executor:         customExec,
@@ -103,6 +114,7 @@ func (e *Engine) Start(parent context.Context) {
 	e.running = true
 	e.mu.Unlock()
 
+	e.startHeartbeat(ctx)
 	e.syncQueueWorkers(ctx)
 
 	e.wg.Add(1)
@@ -126,7 +138,7 @@ func (e *Engine) Start(parent context.Context) {
 		}
 	}()
 
-	if coord, ok := e.store.(store.ClusterCoordinator); ok {
+	if coord, ok := e.store.(store.StaleJobRecoverer); ok {
 		e.wg.Add(1)
 		go func() {
 			defer e.wg.Done()
@@ -153,10 +165,7 @@ func (e *Engine) IsCronLeader() bool {
 }
 
 func (e *Engine) NodeID() string {
-	if coord, ok := e.store.(store.ClusterCoordinator); ok {
-		return coord.NodeID()
-	}
-	return "standalone"
+	return e.cfg.NodeID
 }
 
 func (e *Engine) Stop() {
@@ -317,7 +326,13 @@ func (e *Engine) executeJob(parent context.Context, job *store.Job, defaultTimeo
 	// If lease ownership is lost (e.g. network partition / GC pause), immediately cancel
 	// execution and skip Complete() so this stale worker cannot overwrite the new owner's state.
 	var leaseLost atomic.Bool
-	if coord, ok := e.store.(store.ClusterCoordinator); ok {
+	var renew func(time.Duration) error
+	if leases, ok := e.store.(store.ClaimLeases); ok {
+		renew = func(ttl time.Duration) error { return leases.RenewClaimLease(job, ttl) }
+	} else if coord, ok := e.store.(store.ClusterCoordinator); ok {
+		renew = func(ttl time.Duration) error { return coord.RenewJobLease(job.ID, ttl) }
+	}
+	if renew != nil {
 		renewInterval := e.cfg.LeaseRenewInterval
 		if renewInterval <= 0 {
 			renewInterval = 30 * time.Second
@@ -339,19 +354,19 @@ func (e *Engine) executeJob(parent context.Context, job *store.Job, defaultTimeo
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					err := coord.RenewJobLease(job.ID, leaseTTL)
+					err := renew(leaseTTL)
 					if err == nil {
 						consecutiveErr = 0
 						continue
 					}
 					if errors.Is(err, store.ErrLeaseLost) {
-						log.Printf("[taskd] lease lost for job=%s node=%s; cancelling local execution", job.ID, coord.NodeID())
+						log.Printf("[taskd] lease lost for job=%s node=%s; cancelling local execution", job.ID, e.NodeID())
 						leaseLost.Store(true)
 						cancel()
 						return
 					}
 					consecutiveErr++
-					log.Printf("[taskd] lease renew error (%d/3) for job=%s node=%s: %v", consecutiveErr, job.ID, coord.NodeID(), err)
+					log.Printf("[taskd] lease renew error (%d/3) for job=%s node=%s: %v", consecutiveErr, job.ID, e.NodeID(), err)
 					if consecutiveErr >= 3 {
 						log.Printf("[taskd] lease renew failed 3 times for job=%s; cancelling local execution to prevent split-brain", job.ID)
 						leaseLost.Store(true)
@@ -369,7 +384,13 @@ func (e *Engine) executeJob(parent context.Context, job *store.Job, defaultTimeo
 		return
 	}
 	if parent.Err() != nil {
-		if err := e.store.Interrupt(job.ID); err != nil {
+		var err error
+		if leases, ok := e.store.(store.ClaimLeases); ok {
+			err = leases.InterruptClaim(job)
+		} else {
+			err = e.store.Interrupt(job.ID)
+		}
+		if err != nil {
 			log.Printf("release interrupted job=%s: %v", job.ID, err)
 		}
 		return
@@ -378,7 +399,7 @@ func (e *Engine) executeJob(parent context.Context, job *store.Job, defaultTimeo
 		res.Err = ctx.Err()
 	}
 	if res.Err == nil {
-		e.complete(job.ID, store.StatusSucceeded, res.Stdout, res.Stderr, "", time.Time{})
+		e.complete(job, store.StatusSucceeded, res.Stdout, res.Stderr, "", time.Time{})
 		return
 	}
 
@@ -387,16 +408,22 @@ func (e *Engine) executeJob(parent context.Context, job *store.Job, defaultTimeo
 	if !res.NoRetry && job.Attempts <= job.MaxRetries {
 		delaySec := e.retryDelayForAttempt(job)
 		nextAt := time.Now().Add(time.Duration(delaySec) * time.Second)
-		e.complete(job.ID, store.StatusPending, res.Stdout, res.Stderr, errMsg, nextAt)
+		e.complete(job, store.StatusPending, res.Stdout, res.Stderr, errMsg, nextAt)
 		return
 	}
-	e.complete(job.ID, store.StatusDead, res.Stdout, res.Stderr, errMsg, time.Time{})
+	e.complete(job, store.StatusDead, res.Stdout, res.Stderr, errMsg, time.Time{})
 }
 
 // complete reports storage failures instead of treating an uncommitted result as durable.
-func (e *Engine) complete(id string, status store.JobStatus, stdout, stderr, errMsg string, next time.Time) {
-	if err := e.store.Complete(id, status, stdout, stderr, errMsg, next); err != nil {
-		log.Printf("complete job=%s: %v", id, err)
+func (e *Engine) complete(job *store.Job, status store.JobStatus, stdout, stderr, errMsg string, next time.Time) {
+	var err error
+	if leases, ok := e.store.(store.ClaimLeases); ok {
+		err = leases.CompleteClaim(job, status, stdout, stderr, errMsg, next)
+	} else {
+		err = e.store.Complete(job.ID, status, stdout, stderr, errMsg, next)
+	}
+	if err != nil {
+		log.Printf("complete job=%s: %v", job.ID, err)
 	}
 }
 
@@ -433,22 +460,21 @@ func (e *Engine) cronLoop(ctx context.Context) {
 			e.mu.Lock()
 			e.isCronLeader = leader
 			e.mu.Unlock()
-			if !leader {
-				continue
-			}
-			minuteKey := now.Unix() / 60
-			if minuteKey == e.lastCronMinute {
-				continue
-			}
-			e.lastCronMinute = minuteKey
-			e.tickCrons(now.Truncate(time.Minute))
+			e.scheduleCronTick(now)
 		}
 	}
 }
 
 func (e *Engine) tickCrons(now time.Time) {
+	e.tickCronModes(now, true, true)
+}
+
+func (e *Engine) tickCronModes(now time.Time, global, targeted bool) {
 	for _, spec := range e.store.ListCrons() {
-		if !spec.Enabled {
+		if (spec.Affinity().Empty() && !global) || (!spec.Affinity().Empty() && !targeted) {
+			continue
+		}
+		if !spec.Enabled || !e.shouldScheduleCron(spec) {
 			continue
 		}
 		expr, err := cron.Parse(spec.Expr)
@@ -475,14 +501,17 @@ func (e *Engine) TriggerCron(spec store.CronSpec, now time.Time) (*store.Job, er
 		}
 	}
 	job, err := e.store.Enqueue(&store.Job{
-		Queue:        spec.Queue,
-		Executor:     spec.Executor,
-		Handler:      spec.Handler,
-		Args:         spec.Args,
-		UniqueKey:    fmt.Sprintf("cron:%s:%d", spec.ID, now.Unix()/60),
-		PartitionKey: spec.PartitionKey,
-		TimeoutSec:   spec.TimeoutSec,
-		RetryDelays:  spec.RetryDelays,
+		TargetRegions: append([]string(nil), spec.TargetRegions...),
+		TargetNodes:   append([]string(nil), spec.TargetNodes...),
+		TargetTags:    append([]string(nil), spec.TargetTags...),
+		Queue:         spec.Queue,
+		Executor:      spec.Executor,
+		Handler:       spec.Handler,
+		Args:          spec.Args,
+		UniqueKey:     fmt.Sprintf("cron:%s:%d", spec.ID, now.Unix()/60),
+		PartitionKey:  spec.PartitionKey,
+		TimeoutSec:    spec.TimeoutSec,
+		RetryDelays:   spec.RetryDelays,
 	})
 	if err != nil {
 		return nil, err
@@ -652,6 +681,7 @@ func (d *DefaultExecutor) execPHPCLI(ctx context.Context, job *store.Job) ExecRe
 		"--job-id="+job.ID,
 	)
 	cmd := exec.CommandContext(ctx, d.cfg.PHPBin, cliArgs...)
+	cmd.Env = d.childEnvironment()
 	if d.cfg.PHPWorkDir != "" {
 		cmd.Dir = d.cfg.PHPWorkDir
 	}
@@ -660,6 +690,7 @@ func (d *DefaultExecutor) execPHPCLI(ctx context.Context, job *store.Job) ExecRe
 
 func (d *DefaultExecutor) execShell(ctx context.Context, job *store.Job) ExecResult {
 	cmd := exec.CommandContext(ctx, "sh", "-c", job.Handler)
+	cmd.Env = d.childEnvironment()
 	if d.cfg.PHPWorkDir != "" {
 		cmd.Dir = d.cfg.PHPWorkDir
 	}

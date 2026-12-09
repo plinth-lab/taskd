@@ -1,0 +1,54 @@
+# Plinth taskd
+
+> 零 Swoole 单二进制 Go 异步任务队列与 Cron 调度引擎，支持 file/mysql/redis 驱动、PGID 超时强杀、unique_key 防重、partition_key 分区串行与多阶段 pipeline 编排。
+
+## HTTP API Endpoints
+
+- `POST /api/jobs` (Header: X-Taskd-Token): 派发异步任务；成功返回 HTTP 200 {"ok":true,"job":{...},"duplicate":false}，命中同队列活跃 unique_key 时返回原 job 且 duplicate=true；存储写入失败返回 HTTP 503。
+  - Request fields: `queue`, `executor (php-cli | http | shell | pipeline)`, `handler`, `args`, `unique_key`, `partition_key`, `delay_sec`, `max_retries`, `retry_delays`, `target_regions`, `target_nodes`, `target_tags`
+- `GET /api/jobs` (Header: X-Taskd-Token): 按队列与状态分页查询任务列表（如 ?queue=serial_default&status=dead&limit=100，limit 默认 100，最大 5000）。
+- `GET /api/jobs/:id` (Header: X-Taskd-Token): 查询单个任务详情与执行日志（stdout/stderr 各保留前 32 KiB，HTTP 响应保留前 64 KiB）。
+- `POST /api/jobs/:id/retry` (Header: X-Taskd-Token): 将 dead/失败任务手动重置回 pending 重新调度执行。
+- `GET /api/health` (Public): 公开健康检查端点，无需 X-Taskd-Token，供负载均衡与探活脚本调用。
+
+## Executors
+
+- **php-cli**: 按独立 argv 调用 PHP CLI：<php_bin> <php_entry> [<php_command>] <handler> --args-base64=<base64(JSON(args))> --job-id=<job.ID>；退出码 0 成功，64 不可重试。
+- **http**: 携带 X-Taskd-Token 认证头向目标 URL 发起 POST JSON 回调；HTTP 400/422 视为不可重试业务错误。
+- **shell**: 执行系统命令，支持 PGID 进程组级超时强杀，避免孤儿进程。
+- **pipeline**: 二维阶段数组编排：外层阶段串行、内层分支并行，单分支支持 chain 串联；子步骤退出码 64 或 HTTP 400/422 聚合 NoRetry 直接进入 dead。
+
+## Pipeline Orchestration
+
+- Structure: Stage[][]（外层串行阶段，内层并行分支；分支对象支持 { executor, handler, args } 或 { chain: [...] }）
+- NoRetry Aggregation: 任意子步骤返回退出码 64 或 HTTP 400/422 将向上聚合 NoRetry，整条 pipeline 直接进入 dead，不重复重跑前置步骤。
+
+## Storage Drivers
+
+- **file**: 默认零外部依赖本机文件驱动，适合单机快速启动，不支持多进程共享文件。
+- **mysql**: 关系型数据库共享存储驱动，支持多节点共享队列与 table_prefix 隔离。
+- **redis**: 高性能分布式存储驱动，内置分布式 Lua 锁、租约崩溃自动回收与多地区亲和扫描。
+
+## Authentication & Security
+
+- Header: `X-Taskd-Token`
+- Config / Flags: `-token YOUR_SECRET`, `JSON "token"`, `-strict-auth`, `JSON "strict_auth": true`
+- Notes: API 请求与 HTTP 回调均使用 X-Taskd-Token 共享密钥头；/api/health 保持公开；生产环境建议开启 strict_auth 并通过 HTTPS/TLS 反代暴露。
+
+## Multi-Region & Multi-Node Affinity
+
+- Node config: `region`, `node_id`, `tags`, `php_env`
+- Job / Cron target filters: `target_regions`, `target_nodes`, `target_tags`
+- CLI overrides: `-region`, `-node-id`, `-tags`
+
+## Reliability & Deployment
+
+- `unique_key`: 仅在同一 queue 的 pending/running 活跃态防重；进入 succeeded/dead 后可再次入队。
+- `partition_key`: 同分区严格串行，跨分区并行执行。
+- Graceful shutdown: SIGTERM/SIGINT 先停止调度并给予 10 秒宽限；未完成任务恢复 pending 且归还本次 attempt。
+- Cross-compile static binaries: `./build.sh` (generates zero-CGO binaries + `deploy/taskd.service` + `deploy/taskd-ensure.sh`)
+
+## Links
+
+- Repository: https://github.com/plinth-lab/taskd
+- Full Guide: https://plinth-lab.com/guide/taskd-async

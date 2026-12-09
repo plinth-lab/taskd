@@ -2,9 +2,9 @@
 package store
 
 import (
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -16,10 +16,13 @@ import (
 
 // MySQLStore persists queues, crons, and jobs in MySQL 5.7+ / 8.0+.
 type MySQLStore struct {
+	nodeState
 	db     *sql.DB
 	prefix string
 	seqMu  sync.Mutex
 	seq    int64
+	nodeID string
+	claims sync.Map
 }
 
 func NewMySQLStore(dsn, tablePrefix string) (*MySQLStore, error) {
@@ -51,78 +54,20 @@ func NewMySQLStore(dsn, tablePrefix string) (*MySQLStore, error) {
 	if tablePrefix == "" {
 		tablePrefix = "taskd_"
 	}
-	s := &MySQLStore{db: db, prefix: tablePrefix}
+	s := &MySQLStore{db: db, prefix: tablePrefix, nodeID: generateNodeID()}
 	if err := s.initSchema(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	// Recover any jobs left in running state from an unclean shutdown.
-	_, _ = db.Exec("UPDATE `" + s.tbl("job") + "` SET status = 'pending' WHERE status = 'running'")
+	if _, err := s.recoverExpired(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
 func (s *MySQLStore) tbl(name string) string {
 	return s.prefix + name
-}
-
-func (s *MySQLStore) initSchema() error {
-	ddls := []string{
-		"CREATE TABLE IF NOT EXISTS `" + s.tbl("queue") + "` (" +
-			"`name` VARCHAR(100) NOT NULL PRIMARY KEY," +
-			"`concurrency` INT NOT NULL DEFAULT 1," +
-			"`timeout_sec` INT NOT NULL DEFAULT 300," +
-			"`paused` TINYINT(1) NOT NULL DEFAULT 0," +
-			"`description` VARCHAR(255) NOT NULL DEFAULT ''," +
-			"`updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP" +
-			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
-		"CREATE TABLE IF NOT EXISTS `" + s.tbl("cron") + "` (" +
-			"`id` VARCHAR(100) NOT NULL PRIMARY KEY," +
-			"`name` VARCHAR(160) NOT NULL DEFAULT ''," +
-			"`expr` VARCHAR(80) NOT NULL," +
-			"`queue` VARCHAR(100) NOT NULL," +
-			"`executor` VARCHAR(32) NOT NULL DEFAULT 'php-cli'," +
-			"`handler` VARCHAR(255) NOT NULL," +
-			"`args_json` TEXT," +
-			"`partition_key` VARCHAR(120) NOT NULL DEFAULT ''," +
-			"`timeout_sec` INT NOT NULL DEFAULT 0," +
-			"`retry_delays_json` VARCHAR(255) NOT NULL DEFAULT '[]'," +
-			"`enabled` TINYINT(1) NOT NULL DEFAULT 1," +
-			"`last_run_at` DATETIME NULL," +
-			"`next_run_at` DATETIME NULL," +
-			"`updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP" +
-			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
-		"CREATE TABLE IF NOT EXISTS `" + s.tbl("job") + "` (" +
-			"`seq_id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY," +
-			"`id` VARCHAR(80) NOT NULL UNIQUE," +
-			"`queue` VARCHAR(100) NOT NULL," +
-			"`executor` VARCHAR(32) NOT NULL DEFAULT 'php-cli'," +
-			"`handler` VARCHAR(255) NOT NULL," +
-			"`args_json` MEDIUMTEXT," +
-			"`unique_key` VARCHAR(160) NOT NULL DEFAULT ''," +
-			"`partition_key` VARCHAR(120) NOT NULL DEFAULT ''," +
-			"`status` VARCHAR(20) NOT NULL DEFAULT 'pending'," +
-			"`attempts` INT NOT NULL DEFAULT 0," +
-			"`max_retries` INT NOT NULL DEFAULT 0," +
-			"`retry_delays_json` VARCHAR(255) NOT NULL DEFAULT '[]'," +
-			"`timeout_sec` INT NOT NULL DEFAULT 0," +
-			"`run_at` DATETIME NOT NULL," +
-			"`created_at` DATETIME NOT NULL," +
-			"`started_at` DATETIME NULL," +
-			"`finished_at` DATETIME NULL," +
-			"`duration_ms` BIGINT NOT NULL DEFAULT 0," +
-			"`stdout` MEDIUMTEXT," +
-			"`stderr` MEDIUMTEXT," +
-			"`error` TEXT," +
-			"KEY `idx_queue_status_run` (`queue`, `status`, `run_at`, `seq_id`)," +
-			"KEY `idx_queue_unique` (`queue`, `unique_key`, `status`)" +
-			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
-	}
-	for _, ddl := range ddls {
-		if _, err := s.db.Exec(ddl); err != nil {
-			return fmt.Errorf("init mysql schema: %w", err)
-		}
-	}
-	return nil
 }
 
 func (s *MySQLStore) Close() error {
@@ -229,12 +174,13 @@ func (s *MySQLStore) UpsertCron(spec CronSpec) error {
 	}
 	retryJSON, _ := json.Marshal(spec.RetryDelays)
 	_, err = s.db.Exec(
-		"INSERT INTO `"+s.tbl("cron")+"` (`id`,`name`,`expr`,`queue`,`executor`,`handler`,`args_json`,`partition_key`,`timeout_sec`,`retry_delays_json`,`enabled`,`last_run_at`,`next_run_at`) "+
-			"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "+
-			"ON DUPLICATE KEY UPDATE `name`=VALUES(`name`),`expr`=VALUES(`expr`),`queue`=VALUES(`queue`),`executor`=VALUES(`executor`),`handler`=VALUES(`handler`),`args_json`=VALUES(`args_json`),`partition_key`=VALUES(`partition_key`),`timeout_sec`=VALUES(`timeout_sec`),`retry_delays_json`=VALUES(`retry_delays_json`),`enabled`=VALUES(`enabled`),`last_run_at`=VALUES(`last_run_at`),`next_run_at`=VALUES(`next_run_at`)",
+		"INSERT INTO `"+s.tbl("cron")+"` (`id`,`name`,`expr`,`queue`,`executor`,`handler`,`args_json`,`partition_key`,`timeout_sec`,`retry_delays_json`,`enabled`,`last_run_at`,`next_run_at`,`target_regions`,`target_nodes`,`target_tags`) "+
+			"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "+
+			"ON DUPLICATE KEY UPDATE `name`=VALUES(`name`),`expr`=VALUES(`expr`),`queue`=VALUES(`queue`),`executor`=VALUES(`executor`),`handler`=VALUES(`handler`),`args_json`=VALUES(`args_json`),`partition_key`=VALUES(`partition_key`),`timeout_sec`=VALUES(`timeout_sec`),`retry_delays_json`=VALUES(`retry_delays_json`),`enabled`=VALUES(`enabled`),`last_run_at`=VALUES(`last_run_at`),`next_run_at`=VALUES(`next_run_at`),`target_regions`=VALUES(`target_regions`),`target_nodes`=VALUES(`target_nodes`),`target_tags`=VALUES(`target_tags`)",
 		spec.ID, spec.Name, spec.Expr, spec.Queue, spec.Executor, spec.Handler, string(argsJSON),
 		spec.PartitionKey, spec.TimeoutSec, string(retryJSON), boolToInt(spec.Enabled),
 		nullTime(spec.LastRunAt), nullTime(spec.NextRunAt),
+		jsonStrings(spec.TargetRegions), jsonStrings(spec.TargetNodes), jsonStrings(spec.TargetTags),
 	)
 	return err
 }
@@ -245,7 +191,7 @@ func (s *MySQLStore) DeleteCron(id string) error {
 }
 
 func (s *MySQLStore) ListCrons() []CronSpec {
-	rows, err := s.db.Query("SELECT `id`,`name`,`expr`,`queue`,`executor`,`handler`,`args_json`,`partition_key`,`timeout_sec`,`retry_delays_json`,`enabled`,`last_run_at`,`next_run_at` FROM `" + s.tbl("cron") + "` ORDER BY `id` ASC")
+	rows, err := s.db.Query("SELECT `id`,`name`,`expr`,`queue`,`executor`,`handler`,`args_json`,`partition_key`,`timeout_sec`,`retry_delays_json`,`enabled`,`last_run_at`,`next_run_at`,`target_regions`,`target_nodes`,`target_tags` FROM `" + s.tbl("cron") + "` ORDER BY `id` ASC")
 	if err != nil {
 		return nil
 	}
@@ -260,7 +206,7 @@ func (s *MySQLStore) ListCrons() []CronSpec {
 }
 
 func (s *MySQLStore) GetCron(id string) (CronSpec, bool) {
-	row := s.db.QueryRow("SELECT `id`,`name`,`expr`,`queue`,`executor`,`handler`,`args_json`,`partition_key`,`timeout_sec`,`retry_delays_json`,`enabled`,`last_run_at`,`next_run_at` FROM `"+s.tbl("cron")+"` WHERE `id` = ?", id)
+	row := s.db.QueryRow("SELECT `id`,`name`,`expr`,`queue`,`executor`,`handler`,`args_json`,`partition_key`,`timeout_sec`,`retry_delays_json`,`enabled`,`last_run_at`,`next_run_at`,`target_regions`,`target_nodes`,`target_tags` FROM `"+s.tbl("cron")+"` WHERE `id` = ?", id)
 	return scanCron(row)
 }
 
@@ -273,29 +219,13 @@ func (s *MySQLStore) Enqueue(job *Job) (*Job, error) {
 			return nil, err
 		}
 	}
-	if job.UniqueKey != "" {
-		var existingID string
-		err := s.db.QueryRow(
-			"SELECT `id` FROM `"+s.tbl("job")+"` WHERE `queue` = ? AND `unique_key` = ? AND `status` IN ('pending','running') LIMIT 1",
-			job.Queue, job.UniqueKey,
-		).Scan(&existingID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
-		if err == nil && existingID != "" {
-			if existing, ok := s.GetJob(existingID); ok {
-				existing.Duplicate = true
-				return existing, nil
-			}
-		}
-	}
 	now := time.Now()
 	s.seqMu.Lock()
 	s.seq++
 	seq := s.seq
 	s.seqMu.Unlock()
 	if job.ID == "" {
-		job.ID = fmt.Sprintf("job_%d_%d", now.UnixMilli(), seq)
+		job.ID = fmt.Sprintf("job_%d_%d_%s", now.UnixMilli(), seq, rand.Text())
 	}
 	if job.Executor == "" {
 		job.Executor = "php-cli"
@@ -313,107 +243,41 @@ func (s *MySQLStore) Enqueue(job *Job) (*Job, error) {
 		return nil, err
 	}
 	retryJSON, _ := json.Marshal(job.RetryDelays)
-	_, err = s.db.Exec(
-		"INSERT INTO `"+s.tbl("job")+"` (`id`,`queue`,`executor`,`handler`,`args_json`,`unique_key`,`partition_key`,`status`,`attempts`,`max_retries`,`retry_delays_json`,`timeout_sec`,`run_at`,`created_at`) "+
-			"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if existing, err := s.reserveUnique(tx, job); err != nil {
+		return nil, err
+	} else if existing != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		existing.Duplicate = true
+		return existing, nil
+	}
+	_, err = tx.Exec(
+		"INSERT INTO `"+s.tbl("job")+"` (`id`,`queue`,`executor`,`handler`,`args_json`,`unique_key`,`partition_key`,`status`,`attempts`,`max_retries`,`retry_delays_json`,`timeout_sec`,`run_at`,`created_at`,`target_regions`,`target_nodes`,`target_tags`) "+
+			"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
 		job.ID, job.Queue, job.Executor, job.Handler, string(argsJSON),
 		job.UniqueKey, job.PartitionKey, string(job.Status), job.Attempts, job.MaxRetries,
 		string(retryJSON), job.TimeoutSec, job.RunAt, job.CreatedAt,
+		jsonStrings(job.TargetRegions), jsonStrings(job.TargetNodes), jsonStrings(job.TargetTags),
 	)
 	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	cp := *job
 	return &cp, nil
 }
 
-func (s *MySQLStore) ClaimNext(queue string, now time.Time, activePartitions map[string]bool) (*Job, error) {
-	q, ok := s.GetQueue(queue)
-	if !ok || q.Paused {
-		return nil, nil
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	query := "SELECT `id`,`queue`,`executor`,`handler`,`args_json`,`unique_key`,`partition_key`,`status`,`attempts`,`max_retries`,`retry_delays_json`,`timeout_sec`,`run_at`,`created_at`,`started_at`,`finished_at`,`duration_ms`,`stdout`,`stderr`,`error` " +
-		"FROM `" + s.tbl("job") + "` WHERE `queue` = ? AND `status` = 'pending' AND `run_at` <= ?"
-	args := []any{queue, now}
-	if len(activePartitions) > 0 {
-		placeholders := make([]string, 0, len(activePartitions))
-		for pk := range activePartitions {
-			placeholders = append(placeholders, "?")
-			args = append(args, pk)
-		}
-		query += " AND (`partition_key` = '' OR `partition_key` NOT IN (" + strings.Join(placeholders, ",") + "))"
-	}
-	query += " ORDER BY `seq_id` ASC LIMIT 1 FOR UPDATE"
-
-	job, found := scanJob(tx.QueryRow(query, args...))
-	if !found {
-		return nil, nil
-	}
-	job.Status = StatusRunning
-	job.Attempts++
-	job.StartedAt = now
-	job.Error = ""
-	if _, err := tx.Exec(
-		"UPDATE `"+s.tbl("job")+"` SET `status`='running', `attempts`=?, `started_at`=?, `error`='' WHERE `id`=?",
-		job.Attempts, now, job.ID,
-	); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return job, nil
-}
-
-func (s *MySQLStore) Complete(id string, status JobStatus, stdout, stderr, errMsg string, nextRunAt time.Time) error {
-	now := time.Now()
-	var durMs int64
-	if j, ok := s.GetJob(id); ok && !j.StartedAt.IsZero() {
-		durMs = now.Sub(j.StartedAt).Milliseconds()
-	}
-	if status == StatusPending && !nextRunAt.IsZero() {
-		_, err := s.db.Exec(
-			"UPDATE `"+s.tbl("job")+"` SET `status`=?, `stdout`=?, `stderr`=?, `error`=?, `finished_at`=?, `duration_ms`=?, `run_at`=? WHERE `id`=?",
-			string(status), truncateStr(stdout, 32768), truncateStr(stderr, 32768), errMsg, now, durMs, nextRunAt, id,
-		)
-		return err
-	}
-	_, err := s.db.Exec(
-		"UPDATE `"+s.tbl("job")+"` SET `status`=?, `stdout`=?, `stderr`=?, `error`=?, `finished_at`=?, `duration_ms`=? WHERE `id`=?",
-		string(status), truncateStr(stdout, 32768), truncateStr(stderr, 32768), errMsg, now, durMs, id,
-	)
-	return err
-}
-func (s *MySQLStore) RetryNow(id string) (*Job, error) {
-	j, ok := s.GetJob(id)
-	if !ok {
-		return nil, fmt.Errorf("job %q not found", id)
-	}
-	if j.Status == StatusRunning {
-		return nil, fmt.Errorf("job %q is currently running", id)
-	}
-	now := time.Now()
-	if _, err := s.db.Exec(
-		"UPDATE `"+s.tbl("job")+"` SET `status`='pending', `run_at`=?, `error`='' WHERE `id`=?",
-		now, id,
-	); err != nil {
-		return nil, err
-	}
-	j.Status = StatusPending
-	j.RunAt = now
-	j.Error = ""
-	return j, nil
-}
-
 func (s *MySQLStore) GetJob(id string) (*Job, bool) {
 	return scanJob(s.db.QueryRow(
-		"SELECT `id`,`queue`,`executor`,`handler`,`args_json`,`unique_key`,`partition_key`,`status`,`attempts`,`max_retries`,`retry_delays_json`,`timeout_sec`,`run_at`,`created_at`,`started_at`,`finished_at`,`duration_ms`,`stdout`,`stderr`,`error` FROM `"+s.tbl("job")+"` WHERE `id` = ?",
+		"SELECT `id`,`queue`,`executor`,`handler`,`args_json`,`unique_key`,`partition_key`,`status`,`attempts`,`max_retries`,`retry_delays_json`,`timeout_sec`,`run_at`,`created_at`,`started_at`,`finished_at`,`duration_ms`,`stdout`,`stderr`,`error`,`target_regions`,`target_nodes`,`target_tags` FROM `"+s.tbl("job")+"` WHERE `id` = ?",
 		id,
 	))
 }
@@ -422,7 +286,7 @@ func (s *MySQLStore) ListJobs(queue string, status JobStatus, limit int) []*Job 
 	if limit <= 0 {
 		limit = 100
 	}
-	query := "SELECT `id`,`queue`,`executor`,`handler`,`args_json`,`unique_key`,`partition_key`,`status`,`attempts`,`max_retries`,`retry_delays_json`,`timeout_sec`,`run_at`,`created_at`,`started_at`,`finished_at`,`duration_ms`,`stdout`,`stderr`,`error` FROM `" + s.tbl("job") + "` WHERE 1=1"
+	query := "SELECT `id`,`queue`,`executor`,`handler`,`args_json`,`unique_key`,`partition_key`,`status`,`attempts`,`max_retries`,`retry_delays_json`,`timeout_sec`,`run_at`,`created_at`,`started_at`,`finished_at`,`duration_ms`,`stdout`,`stderr`,`error`,`target_regions`,`target_nodes`,`target_tags` FROM `" + s.tbl("job") + "` WHERE 1=1"
 	var args []any
 	if queue != "" {
 		query += " AND `queue` = ?"
@@ -454,13 +318,17 @@ type scanner interface {
 
 func scanCron(sc scanner) (CronSpec, bool) {
 	var c CronSpec
-	var argsRaw, retryRaw sql.NullString
+	var argsRaw, retryRaw, regions, nodes, tags sql.NullString
 	var enabled int
 	var lastAt, nextAt sql.NullTime
 	if err := sc.Scan(
 		&c.ID, &c.Name, &c.Expr, &c.Queue, &c.Executor, &c.Handler,
 		&argsRaw, &c.PartitionKey, &c.TimeoutSec, &retryRaw, &enabled, &lastAt, &nextAt,
+		&regions, &nodes, &tags,
 	); err != nil {
+		return CronSpec{}, false
+	}
+	if err := decodeAffinity(regions, nodes, tags, &c.TargetRegions, &c.TargetNodes, &c.TargetTags); err != nil {
 		return CronSpec{}, false
 	}
 	c.Enabled = enabled != 0
@@ -480,17 +348,25 @@ func scanCron(sc scanner) (CronSpec, bool) {
 }
 
 func scanJob(sc scanner) (*Job, bool) {
+	j, err := scanJobResult(sc)
+	return j, err == nil
+}
+
+func scanJobResult(sc scanner) (*Job, error) {
 	var j Job
 	var statusStr string
-	var argsRaw, retryRaw, stdout, stderr, errStr sql.NullString
+	var argsRaw, retryRaw, stdout, stderr, errStr, regions, nodes, tags sql.NullString
 	var startedAt, finishedAt sql.NullTime
 	if err := sc.Scan(
 		&j.ID, &j.Queue, &j.Executor, &j.Handler, &argsRaw,
 		&j.UniqueKey, &j.PartitionKey, &statusStr, &j.Attempts, &j.MaxRetries,
 		&retryRaw, &j.TimeoutSec, &j.RunAt, &j.CreatedAt, &startedAt, &finishedAt,
-		&j.DurationMs, &stdout, &stderr, &errStr,
+		&j.DurationMs, &stdout, &stderr, &errStr, &regions, &nodes, &tags,
 	); err != nil {
-		return nil, false
+		return nil, err
+	}
+	if err := decodeAffinity(regions, nodes, tags, &j.TargetRegions, &j.TargetNodes, &j.TargetTags); err != nil {
+		return nil, err
 	}
 	j.Status = JobStatus(statusStr)
 	if argsRaw.Valid && argsRaw.String != "" {
@@ -508,7 +384,7 @@ func scanJob(sc scanner) (*Job, bool) {
 	j.Stdout = stdout.String
 	j.Stderr = stderr.String
 	j.Error = errStr.String
-	return &j, true
+	return &j, nil
 }
 
 func boolToInt(v bool) int {
@@ -523,10 +399,4 @@ func nullTime(t time.Time) any {
 		return nil
 	}
 	return t
-}
-
-// Interrupt returns a running claim to pending without consuming its attempt.
-func (s *MySQLStore) Interrupt(id string) error {
-	_, err := s.db.Exec("UPDATE `"+s.tbl("job")+"` SET `status`='pending', `attempts`=GREATEST(`attempts`-1,0), `started_at`=NULL WHERE `id`=? AND `status`='running'", id)
-	return err
 }

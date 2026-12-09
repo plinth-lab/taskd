@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -19,6 +20,10 @@ import (
 )
 
 type fileConfig struct {
+	Region        string              `json:"region,omitempty"`
+	NodeID        string              `json:"node_id,omitempty"`
+	Tags          []string            `json:"tags,omitempty"`
+	PHPEnv        map[string]string   `json:"php_env,omitempty"`
 	Addr          string              `json:"addr"`
 	Driver        string              `json:"driver"` // file | mysql | redis
 	DataFile      string              `json:"data_file"`
@@ -54,6 +59,9 @@ func main() {
 	phpCwd := flag.String("php-cwd", "", "PHP project root directory")
 	token := flag.String("token", "", "X-Taskd-Token authentication secret")
 	strictAuth := flag.Bool("strict-auth", false, "reject non-loopback listeners without authentication")
+	region := flag.String("region", "", "execution region (optional)")
+	nodeID := flag.String("node-id", "", "routing node ID (defaults to hostname)")
+	tags := flag.String("tags", "", "comma-separated routing tags")
 	flag.Parse()
 
 	fc := fileConfig{
@@ -81,6 +89,19 @@ func main() {
 		}
 	}
 	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "region":
+			fc.Region = *region
+		case "node-id":
+			fc.NodeID = *nodeID
+		case "tags":
+			fc.Tags = nil
+			for _, tag := range strings.Split(*tags, ",") {
+				if tag = strings.TrimSpace(tag); tag != "" {
+					fc.Tags = append(fc.Tags, tag)
+				}
+			}
+		}
 		if f.Name == "strict-auth" {
 			fc.StrictAuth = *strictAuth
 		}
@@ -139,6 +160,10 @@ func main() {
 	}
 
 	eng := engine.New(st, engine.Config{
+		Region:      fc.Region,
+		NodeID:      fc.NodeID,
+		Tags:        fc.Tags,
+		PHPEnv:      fc.PHPEnv,
 		PHPBin:      fc.PHPBin,
 		PHPEntry:    fc.PHPEntry,
 		PHPCommand:  fc.PHPCommand,

@@ -163,6 +163,82 @@ Example terminal response from `GET /api/jobs/job_example` (optional fields appe
 
 List responses use `{"ok":true,"jobs":[...job objects...]}`. Command stdout and stderr each retain their first 32 KiB. HTTP responses retain their first 64 KiB while verifying the remainder was read completely; truncated or timed-out responses never count as success.
 
+## Multi-Region & Multi-Node Affinity
+
+Optional process settings are `region`, `node_id`, `tags`, and `php_env`. An empty `node_id` defaults to hostname; assign a unique ID to each process in a cluster. Explicit CLI flags `-region`, `-node-id`, and `-tags` (comma-separated) override JSON settings, including empty values to clear them.
+
+```json
+{
+  "region": "sg",
+  "node_id": "sg-1",
+  "tags": [
+    "primary",
+    "batch"
+  ],
+  "php_env": {
+    "APP_ENV": "prod_sg"
+  }
+}
+```
+
+Configure another process with region `us`, node ID `us-1`, and `APP_ENV=prod_us`. Share Redis address/DB/prefix or MySQL database/table_prefix to exchange jobs. The file driver is local only; do not share its snapshot between processes. Region metadata controls task placement; it does not change application databases, HTTP endpoints, or network routes automatically.
+
+Jobs and crons accept optional `target_regions`, `target_nodes`, and `target_tags` arrays. Values within a dimension use OR; restricted dimensions use AND. Omitted or empty arrays impose no restriction. At least one target tag must be present on the node. Unmatched jobs stay pending until an eligible worker is available. Redis scans past foreign jobs without charging them against the local candidate scan budget.
+
+Example cron entries (the same `target_*` fields work with `POST /api/jobs`):
+
+```json
+[
+  {
+    "id": "global",
+    "expr": "0 * * * *",
+    "queue": "serial_default",
+    "executor": "shell",
+    "handler": "echo global",
+    "enabled": true
+  },
+  {
+    "id": "sg-only",
+    "expr": "0 * * * *",
+    "queue": "serial_default",
+    "executor": "shell",
+    "handler": "echo sg",
+    "enabled": true,
+    "target_regions": [
+      "sg"
+    ],
+    "target_nodes": [
+      "sg-1"
+    ],
+    "target_tags": [
+      "primary"
+    ]
+  },
+  {
+    "id": "us-only",
+    "expr": "0 * * * *",
+    "queue": "serial_default",
+    "executor": "shell",
+    "handler": "echo us",
+    "enabled": true,
+    "target_regions": [
+      "us"
+    ],
+    "target_nodes": [
+      "us-1"
+    ]
+  }
+]
+```
+
+Unrestricted crons retain existing scheduling: Redis uses its global leader; file/MySQL retain local scheduling. Targeted crons run only on eligible schedulers and forward all constraints to their jobs. Redis additionally elects a scheduler per targeted cron among eligible nodes (90-second lease), independent of the global leader's region. MySQL retains active-job deduplication for concurrent dispatches and gains no global election guarantee. Handlers must remain idempotent; this is not an exactly-once guarantee.
+
+php-cli and shell executors, including pipeline child steps, inherit `os.Environ()`, overlay `php_env`, then assign `TASKD_REGION` and `TASKD_NODE_ID`. Configuration cannot override these two metadata variables. The parent environment is unchanged; HTTP execution does not inject environment variables. Keep sensitive environment values out of public configuration repositories.
+
+`GET /api/health` retains its existing fields and exposes `region`, `node_id`, and `tags`. `GET /api/nodes` uses the existing `X-Taskd-Token` policy and returns `{"ok":true,"nodes":[...]}` with `node_id`, `region`, `tags`, `started_at`, and `last_seen_at`. Redis reports every 10 seconds with a 30-second TTL; connection failures return storage errors without panicking. File/MySQL report this process only; MySQL has no shared node registry. An empty token follows the existing API authentication behavior.
+
+MySQL startup checks `INFORMATION_SCHEMA` and adds three nullable TEXT columns to both job and cron tables. Old rows remain unrestricted. ALTER privileges are required; MySQL 5.7+ is supported. Upgrade all workers sharing storage before submitting targeted work: older workers ignore affinity, so mixed-version deployments cannot enforce placement.
+
 ## License
 
 [MIT](./LICENSE) © 2026 Plinth Lab (磐石工坊)

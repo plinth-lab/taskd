@@ -307,6 +307,7 @@ func TestRedisMutationPipelineFailuresWithoutNetwork(t *testing.T) {
 				}
 				return nil
 			})
+			st.claims.Store("job", "execution-token")
 			switch method {
 			case "claim":
 				var job *Job

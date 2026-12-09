@@ -163,6 +163,82 @@ Dashboard 输入 token 后点击“保存并刷新”，凭据只在当前标签
 
 列表响应为 `{"ok":true,"jobs":[...上述 job 对象...]}`。执行日志的 stdout/stderr 各保留前 32 KiB；HTTP 响应保留前 64 KiB，同时验证剩余响应已完整读取，断开或超时不会记为成功。
 
+## 多地区与多节点部署（Multi-Region & Multi-Node Affinity）
+
+每个进程可配置 `region`、`node_id`、`tags`、`php_env`；均可省略。`node_id` 留空默认使用 hostname，同一集群内请为每个进程设置唯一值。新增 CLI 参数 `-region`、`-node-id`、`-tags`（逗号分隔）在显式传入时覆盖 JSON 配置，包括传空清除。
+
+```json
+{
+  "region": "sg",
+  "node_id": "sg-1",
+  "tags": [
+    "primary",
+    "batch"
+  ],
+  "php_env": {
+    "APP_ENV": "prod_sg"
+  }
+}
+```
+
+另一节点可配置 `region: "us"`、`node_id: "us-1"` 和 `APP_ENV: "prod_us"`。使用共享 Redis（相同地址、DB 和 prefix）或 MySQL（相同库与 table_prefix）交换任务；file 驱动仅用于本机部署，不支持多进程共享文件。地区信息决定任务放置，不会自动改变数据库、HTTP 地址或网络路由。
+
+Job 与 Cron 都接受可选的 `target_regions`、`target_nodes`、`target_tags` 数组。一个维度中任意值匹配即可；所有非空维度必须同时满足。空数组或省略表示该维度不限；标签要求至少命中一个。不匹配的 Job 保持 pending，匹配节点上线后才能执行。Redis 分页跳过其他地区/节点的任务，不占用本节点的候选扫描预算。
+
+以下片段可作为 Cron 配置（补上其他所需字段）；相同的 `target_*` 字段也可传给 `POST /api/jobs`：
+
+```json
+[
+  {
+    "id": "global",
+    "expr": "0 * * * *",
+    "queue": "serial_default",
+    "executor": "shell",
+    "handler": "echo global",
+    "enabled": true
+  },
+  {
+    "id": "sg-only",
+    "expr": "0 * * * *",
+    "queue": "serial_default",
+    "executor": "shell",
+    "handler": "echo sg",
+    "enabled": true,
+    "target_regions": [
+      "sg"
+    ],
+    "target_nodes": [
+      "sg-1"
+    ],
+    "target_tags": [
+      "primary"
+    ]
+  },
+  {
+    "id": "us-only",
+    "expr": "0 * * * *",
+    "queue": "serial_default",
+    "executor": "shell",
+    "handler": "echo us",
+    "enabled": true,
+    "target_regions": [
+      "us"
+    ],
+    "target_nodes": [
+      "us-1"
+    ]
+  }
+]
+```
+
+无约束 Cron 保留原有选主行为：Redis 全局 Leader 触发；file/MySQL 保持原有本地调度。有约束 Cron 只由匹配节点调度，并把约束透传给 Job；Redis 额外在匹配节点间按 Cron 选主（90 秒租期），不受其他地区全局 Leader 影响。MySQL 按原有防重窗口合并同时派发的活跃任务，不新增全局选主保证。任务仍需实现幂等；此能力不提供 exactly-once 保证。
+
+php-cli 与 shell（含 pipeline 子步骤）继承 `os.Environ()`，再由 `php_env` 覆盖同名变量，最后注入 `TASKD_REGION`、`TASKD_NODE_ID`，配置不能覆盖这两个元变量。不会修改父进程环境，HTTP executor 不注入环境变量。`php_env` 中不要放进公开配置仓库的敏感值。
+
+`GET /api/health` 保留原有响应字段并提供 `region`、`node_id`、`tags`。`GET /api/nodes` 沿用 `X-Taskd-Token` 认证，返回 `{"ok":true,"nodes":[...]}`，节点含 `node_id`、`region`、`tags`、`started_at`、`last_seen_at`。Redis 每 10 秒上报、30 秒过期；故障时返回存储错误而不会 panic。file/MySQL 返回本进程信息；MySQL 暂无共享在线节点目录。未配置 token 时认证行为与其他 API 一致。
+
+MySQL 启动通过 `INFORMATION_SCHEMA` 检查 Job/Cron 表并增量添加三个可空 TEXT 列，旧数据视为无限制；需要相应 ALTER 权限，兼容 MySQL 5.7+。请先升级共享存储的全部 worker 再提交定向任务：旧版本 worker 不识别亲和性，混合版本期间无法保证定向执行。
+
 ## License
 
 [MIT](./LICENSE) © 2026 Plinth Lab (磐石工坊)

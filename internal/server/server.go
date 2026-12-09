@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -31,6 +32,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleDashboard)
 	mux.HandleFunc("/api/health", s.handleHealth)
+	mux.HandleFunc("/api/nodes", s.withAuth(s.handleNodes))
 	mux.HandleFunc("/api/queues", s.withAuth(s.handleQueues))
 	mux.HandleFunc("/api/queues/", s.withAuth(s.handleQueueAction))
 	mux.HandleFunc("/api/jobs", s.withAuth(s.handleJobs))
@@ -52,6 +54,8 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
+		"region":         s.engine.Identity().Region,
+		"tags":           s.engine.Identity().Tags,
 		"ok":             true,
 		"driver":         s.driver,
 		"node_id":        s.engine.NodeID(),
@@ -113,6 +117,10 @@ func (s *Server) handleQueueAction(w http.ResponseWriter, r *http.Request) {
 }
 
 type enqueueReq struct {
+	TargetRegions []string `json:"target_regions,omitempty"`
+	TargetNodes   []string `json:"target_nodes,omitempty"`
+	TargetTags    []string `json:"target_tags,omitempty"`
+
 	Queue        string `json:"queue"`
 	Executor     string `json:"executor"`
 	Handler      string `json:"handler"`
@@ -146,16 +154,19 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 			runAt = runAt.Add(time.Duration(req.DelaySec) * time.Second)
 		}
 		job, err := s.store.Enqueue(&store.Job{
-			Queue:        req.Queue,
-			Executor:     req.Executor,
-			Handler:      req.Handler,
-			Args:         req.Args,
-			UniqueKey:    req.UniqueKey,
-			PartitionKey: req.PartitionKey,
-			MaxRetries:   req.MaxRetries,
-			RetryDelays:  req.RetryDelays,
-			TimeoutSec:   req.TimeoutSec,
-			RunAt:        runAt,
+			TargetRegions: req.TargetRegions,
+			TargetNodes:   req.TargetNodes,
+			TargetTags:    req.TargetTags,
+			Queue:         req.Queue,
+			Executor:      req.Executor,
+			Handler:       req.Handler,
+			Args:          req.Args,
+			UniqueKey:     req.UniqueKey,
+			PartitionKey:  req.PartitionKey,
+			MaxRetries:    req.MaxRetries,
+			RetryDelays:   req.RetryDelays,
+			TimeoutSec:    req.TimeoutSec,
+			RunAt:         runAt,
 		})
 		if err != nil {
 			storageError(w, err)
@@ -304,4 +315,19 @@ func ListenPolicy(addr, token string, strict bool) (warning string, err error) {
 		return fmt.Sprintf("SECURITY WARNING: unauthenticated non-loopback listener %q; configure token or strict_auth=true", addr), nil
 	}
 	return "", nil
+}
+
+func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	nodes, err := s.engine.Nodes(ctx)
+	if err != nil {
+		storageError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "nodes": nodes})
 }

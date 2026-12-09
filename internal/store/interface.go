@@ -40,5 +40,19 @@ type ClusterCoordinator interface {
 	RecoverStaleRunningJobs() int
 }
 
+// ClaimLeases binds every mutation to the immutable claim returned by ClaimNext.
+// Tokens are private execution metadata and never enter the public Job JSON.
+// The ID-only Store methods remain available to existing in-process callers.
+type ClaimLeases interface {
+	RenewClaimLease(job *Job, ttl time.Duration) error
+	CompleteClaim(job *Job, status JobStatus, stdout, stderr, errMsg string, nextRunAt time.Time) error
+	InterruptClaim(job *Job) error
+}
+
+// StaleJobRecoverer allows lease recovery independently of cron leadership.
+type StaleJobRecoverer interface {
+	RecoverStaleRunningJobs() int
+}
+
 // Close is a no-op for FileStore.
 func (s *FileStore) Close() error { return nil }

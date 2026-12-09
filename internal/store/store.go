@@ -32,6 +32,10 @@ type QueueConfig struct {
 }
 
 type CronSpec struct {
+	TargetRegions []string `json:"target_regions,omitempty"`
+	TargetNodes   []string `json:"target_nodes,omitempty"`
+	TargetTags    []string `json:"target_tags,omitempty"`
+
 	ID           string    `json:"id"`
 	Name         string    `json:"name"`
 	Expr         string    `json:"expr"`
@@ -48,6 +52,11 @@ type CronSpec struct {
 }
 
 type Job struct {
+	TargetRegions []string `json:"target_regions,omitempty"`
+	TargetNodes   []string `json:"target_nodes,omitempty"`
+	TargetTags    []string `json:"target_tags,omitempty"`
+
+	leaseToken string // Immutable execution capability; deliberately absent from JSON.
 	// Duplicate is transient enqueue metadata; it never changes the public job JSON.
 	Duplicate    bool      `json:"-"`
 	ID           string    `json:"id"`
@@ -90,6 +99,7 @@ type snapshot struct {
 // FileStore is a crash-safe, zero-dependency persistent store backed by atomic JSON snapshots.
 // It is designed behind clean methods so MySQL/Redis backends can be swapped in seamlessly.
 type FileStore struct {
+	nodeState
 	fs      snapshotFS // nil uses the OS; injectable to exercise filesystem failures
 	mu      sync.Mutex
 	path    string
@@ -227,7 +237,7 @@ func (s *FileStore) UpsertCron(spec CronSpec) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	old, existed := s.crons[spec.ID]
-	s.crons[spec.ID] = spec
+	s.crons[spec.ID] = copyCronAffinity(spec)
 	return s.commitLocked(func() {
 		if existed {
 			s.crons[spec.ID] = old
@@ -254,7 +264,7 @@ func (s *FileStore) ListCrons() []CronSpec {
 	defer s.mu.Unlock()
 	out := make([]CronSpec, 0, len(s.crons))
 	for _, c := range s.crons {
-		out = append(out, c)
+		out = append(out, copyCronAffinity(c))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
@@ -264,7 +274,7 @@ func (s *FileStore) GetCron(id string) (CronSpec, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, ok := s.crons[id]
-	return c, ok
+	return copyCronAffinity(c), ok
 }
 
 // Enqueue inserts a new job. If unique_key matches an existing pending/running job in the same queue,
@@ -272,7 +282,7 @@ func (s *FileStore) GetCron(id string) (CronSpec, bool) {
 func (s *FileStore) Enqueue(job *Job) (*Job, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	input := *job
+	input := copyJobAffinity(*job)
 	job = &input
 	oldSeq := s.seq
 	oldOrder := s.order
@@ -295,7 +305,7 @@ func (s *FileStore) Enqueue(job *Job) (*Job, error) {
 		for _, existing := range s.jobs {
 			if existing.Queue == job.Queue && existing.UniqueKey == job.UniqueKey &&
 				(existing.Status == StatusPending || existing.Status == StatusRunning) {
-				cp := *existing
+				cp := copyJobAffinity(*existing)
 				cp.Duplicate = true
 				return &cp, nil
 			}
@@ -338,7 +348,7 @@ func (s *FileStore) Enqueue(job *Job) (*Job, error) {
 	}); err != nil {
 		return nil, err
 	}
-	cp := stored
+	cp := copyJobAffinity(stored)
 	return &cp, nil
 }
 
@@ -371,12 +381,13 @@ func (s *FileStore) ClaimNext(queue string, now time.Time, activePartitions map[
 	if !ok || q.Paused {
 		return nil, nil
 	}
+	node := s.NodeIdentity()
 	for _, id := range s.order {
 		j, ok := s.jobs[id]
 		if !ok || j.Queue != queue || j.Status != StatusPending {
 			continue
 		}
-		if j.RunAt.After(now) {
+		if !NodeMatchesTarget(node, j.Affinity()) || j.RunAt.After(now) {
 			continue
 		}
 		if j.PartitionKey != "" && activePartitions[j.PartitionKey] {
@@ -390,7 +401,7 @@ func (s *FileStore) ClaimNext(queue string, now time.Time, activePartitions map[
 		if err := s.commitLocked(func() { *j = old }); err != nil {
 			return nil, err
 		}
-		cp := *j
+		cp := copyJobAffinity(*j)
 		return &cp, nil
 	}
 	return nil, nil
@@ -436,7 +447,7 @@ func (s *FileStore) RetryNow(id string) (*Job, error) {
 	if err := s.commitLocked(func() { *j = old }); err != nil {
 		return nil, err
 	}
-	cp := *j
+	cp := copyJobAffinity(*j)
 	return &cp, nil
 }
 
@@ -447,7 +458,7 @@ func (s *FileStore) GetJob(id string) (*Job, bool) {
 	if !ok {
 		return nil, false
 	}
-	cp := *j
+	cp := copyJobAffinity(*j)
 	return &cp, true
 }
 
@@ -469,7 +480,7 @@ func (s *FileStore) ListJobs(queue string, status JobStatus, limit int) []*Job {
 		if status != "" && j.Status != status {
 			continue
 		}
-		cp := *j
+		cp := copyJobAffinity(*j)
 		out = append(out, &cp)
 	}
 	return out
