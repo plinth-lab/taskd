@@ -249,13 +249,7 @@ func runScheduleCommand(opts LoadOptions) ([]byte, error) {
 	if opts.WorkDir != "" {
 		cmd.Dir = opts.WorkDir
 	}
-	if len(opts.Env) > 0 {
-		env := os.Environ()
-		for k, v := range opts.Env {
-			env = append(env, k+"="+v)
-		}
-		cmd.Env = env
-	}
+	cmd.Env = sanitizedScheduleEnv(opts.Env)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -348,4 +342,35 @@ func normalizeCron(ce CronEntry, seq int) store.CronSpec {
 		RetryDelays:   ce.RetryDelays,
 		Enabled:       enabled,
 	}
+}
+
+var blockedScheduleEnvKeys = map[string]struct{}{
+	"TASKD_TOKEN":          {},
+	"TASKD_REDIS_PASSWORD": {},
+	"TASKD_MYSQL_DSN":      {},
+	"TASKD_HTTP_AUTH_KEY":  {},
+	"DECKCORE_TASKD_TOKEN": {},
+}
+
+// sanitizedScheduleEnv strips taskd admin credentials before launching schedule_command subprocesses.
+func sanitizedScheduleEnv(extra map[string]string) []string {
+	parent := os.Environ()
+	env := make([]string, 0, len(parent)+len(extra))
+	for _, entry := range parent {
+		key := entry
+		if idx := strings.IndexByte(entry, '='); idx >= 0 {
+			key = entry[:idx]
+		}
+		if _, blocked := blockedScheduleEnvKeys[strings.ToUpper(strings.TrimSpace(key))]; blocked {
+			continue
+		}
+		env = append(env, entry)
+	}
+	for k, v := range extra {
+		if _, blocked := blockedScheduleEnvKeys[strings.ToUpper(strings.TrimSpace(k))]; blocked {
+			continue
+		}
+		env = append(env, k+"="+v)
+	}
+	return env
 }

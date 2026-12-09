@@ -3,8 +3,11 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -59,6 +62,13 @@ const maxJSONRequestBodyBytes = 4 << 20
 func (s *Server) limitJSONBodies(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.Body != nil {
+			if r.ContentLength > maxJSONRequestBodyBytes {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+					"ok":    false,
+					"error": "request body too large",
+				})
+				return
+			}
 			r.Body = http.MaxBytesReader(w, r.Body, maxJSONRequestBodyBytes)
 		}
 		next.ServeHTTP(w, r)
@@ -67,12 +77,50 @@ func (s *Server) limitJSONBodies(next http.Handler) http.Handler {
 
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.token != "" && r.Header.Get("X-Taskd-Token") != s.token {
+		if s.token != "" && !s.authorizedToken(r) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
 			return
 		}
 		next(w, r)
 	}
+}
+
+func (s *Server) authorizedToken(r *http.Request) bool {
+	provided := strings.TrimSpace(r.Header.Get("X-Taskd-Token"))
+	if provided == "" {
+		provided = bearerToken(r.Header.Get("Authorization"))
+	}
+	if provided == "" {
+		return false
+	}
+	// Compare fixed-size digests so differing token lengths cannot short-circuit the check.
+	providedDigest := sha256.Sum256([]byte(provided))
+	expectedDigest := sha256.Sum256([]byte(s.token))
+	return subtle.ConstantTimeCompare(providedDigest[:], expectedDigest[:]) == 1
+}
+
+func bearerToken(header string) string {
+	fields := strings.Fields(header)
+	if len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") {
+		return ""
+	}
+	return fields[1]
+}
+
+func decodeJSONRequest(w http.ResponseWriter, r *http.Request, dst any, invalidMessage string) bool {
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var maxBytesError *http.MaxBytesError
+		if errors.As(err, &maxBytesError) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+				"ok":    false,
+				"error": "request body too large",
+			})
+			return false
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": invalidMessage})
+		return false
+	}
+	return true
 }
 
 func (s *Server) handleSchedulesReload(w http.ResponseWriter, r *http.Request) {
@@ -114,7 +162,10 @@ func (s *Server) handleQueues(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "queues": s.store.ListQueues()})
 	case http.MethodPost:
 		var cfg store.QueueConfig
-		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil || strings.TrimSpace(cfg.Name) == "" {
+		if !decodeJSONRequest(w, r, &cfg, "invalid queue config") {
+			return
+		}
+		if strings.TrimSpace(cfg.Name) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid queue config"})
 			return
 		}
@@ -189,7 +240,10 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "jobs": s.store.ListJobs(q, st, limit)})
 	case http.MethodPost:
 		var req enqueueReq
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Handler) == "" {
+		if !decodeJSONRequest(w, r, &req, "handler is required") {
+			return
+		}
+		if strings.TrimSpace(req.Handler) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "handler is required"})
 			return
 		}
@@ -255,7 +309,10 @@ func (s *Server) handleCrons(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "crons": s.store.ListCrons()})
 	case http.MethodPost:
 		var spec store.CronSpec
-		if err := json.NewDecoder(r.Body).Decode(&spec); err != nil || spec.ID == "" || spec.Handler == "" {
+		if !decodeJSONRequest(w, r, &spec, "id and handler required") {
+			return
+		}
+		if spec.ID == "" || spec.Handler == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "id and handler required"})
 			return
 		}

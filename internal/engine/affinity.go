@@ -13,6 +13,16 @@ import (
 	"github.com/plinth-lab/taskd/internal/store"
 )
 
+// Task payloads may need application configuration, but they must never inherit
+// the daemon's management credentials or service connection secrets.
+var childEnvironmentSecretKeys = map[string]struct{}{
+	"TASKD_TOKEN":          {},
+	"TASKD_REDIS_PASSWORD": {},
+	"TASKD_MYSQL_DSN":      {},
+	"TASKD_HTTP_AUTH_KEY":  {},
+	"DECKCORE_TASKD_TOKEN": {},
+}
+
 func copyNodeConfig(cfg Config) Config {
 	if cfg.NodeID == "" {
 		cfg.NodeID, _ = os.Hostname()
@@ -96,6 +106,9 @@ func (d *DefaultExecutor) childEnvironment() []string {
 		}
 	}
 	maps.Copy(values, d.cfg.PHPEnv)
+	for key := range childEnvironmentSecretKeys {
+		delete(values, key)
+	}
 	// Metadata is assigned last so php_env and inherited variables cannot spoof placement.
 	values["TASKD_REGION"] = d.cfg.Region
 	values["TASKD_NODE_ID"] = d.cfg.NodeID
