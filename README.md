@@ -59,6 +59,35 @@ curl -X POST http://127.0.0.1:8090/api/jobs \
   }'
 ```
 
+### Pipeline 多阶段编排示例
+
+`executor: "pipeline"` 的 `args` 为**二维阶段数组**（外层串行阶段，内层并行分支；单个分支可用 `chain` 串行串联多步；任意子步骤返回退出码 `64` 或 HTTP `400/422` 将向上聚合 `NoRetry`，整条 pipeline 直接进入 `dead` 不重复重跑前置步骤）：
+
+```bash
+curl -X POST http://127.0.0.1:8090/api/jobs \
+  -H "Content-Type: application/json" \
+  -H "X-Taskd-Token: change-me-in-production" \
+  -d '{
+    "queue": "parallel_default",
+    "executor": "pipeline",
+    "handler": "daily-reconcile",
+    "args": [
+      [
+        { "executor": "php-cli", "handler": "Reconcile/pullMeta", "args": ["2026-12-08"] },
+        { "executor": "php-cli", "handler": "Reconcile/pullGoogle", "args": ["2026-12-08"] }
+      ],
+      [
+        {
+          "chain": [
+            { "executor": "php-cli", "handler": "Reconcile/merge", "args": ["2026-12-08"] },
+            { "executor": "http", "handler": "https://api.example.com/internal/notify" }
+          ]
+        }
+      ]
+    ]
+  }'
+```
+
 ### 一键跨平台静态交叉编译
 
 ```bash
