@@ -22,25 +22,24 @@ import (
 )
 
 type fileConfig struct {
-	Region        string              `json:"region,omitempty"`
-	NodeID        string              `json:"node_id,omitempty"`
-	Tags          []string            `json:"tags,omitempty"`
-	PHPEnv        map[string]string   `json:"php_env,omitempty"`
-	Addr          string              `json:"addr"`
-	Driver        string              `json:"driver"` // file | mysql | redis
-	DataFile      string              `json:"data_file"`
-	MySQLDSN      string              `json:"mysql_dsn"`
-	TablePrefix   string              `json:"table_prefix"`
-	RedisAddr     string              `json:"redis_addr"`
-	RedisPassword string              `json:"redis_password"`
-	RedisDB       int                 `json:"redis_db"`
-	RedisPrefix   string              `json:"redis_prefix"`
-	StrictAuth    bool                `json:"strict_auth"`
-	Token         string              `json:"token"`
-	PHPBin        string              `json:"php_bin"`
-	PHPEntry      string              `json:"php_entry"`
-	PHPCommand    string              `json:"php_command"`
-	PHPWorkDir    string              `json:"php_work_dir"`
+	Region          string              `json:"region,omitempty"`
+	NodeID          string              `json:"node_id,omitempty"`
+	Tags            []string            `json:"tags,omitempty"`
+	PHPEnv          map[string]string   `json:"php_env,omitempty"`
+	Addr            string              `json:"addr"`
+	Driver          string              `json:"driver"` // file | mysql | redis
+	DataFile        string              `json:"data_file"`
+	MySQLDSN        string              `json:"mysql_dsn"`
+	TablePrefix     string              `json:"table_prefix"`
+	RedisAddr       string              `json:"redis_addr"`
+	RedisPassword   string              `json:"redis_password"`
+	RedisDB         int                 `json:"redis_db"`
+	RedisPrefix     string              `json:"redis_prefix"`
+	Token           string              `json:"token"`
+	PHPBin          string              `json:"php_bin"`
+	PHPEntry        string              `json:"php_entry"`
+	PHPCommand      string              `json:"php_command"`
+	PHPWorkDir      string              `json:"php_work_dir"`
 	HTTPBaseURL     string              `json:"http_base_url"`
 	ScheduleFiles   []string            `json:"schedule_files,omitempty"`
 	ScheduleCommand []string            `json:"schedule_command,omitempty"`
@@ -62,7 +61,11 @@ func main() {
 	phpCmd := flag.String("php-cmd", "task:exec", "PHP CLI command passed before handler (empty to omit)")
 	phpCwd := flag.String("php-cwd", "", "PHP project root directory")
 	token := flag.String("token", "", "X-Taskd-Token authentication secret")
-	strictAuth := flag.Bool("strict-auth", false, "reject non-loopback listeners without authentication")
+	allowInsecureNoAuth := flag.Bool(
+		"allow-insecure-no-auth",
+		false,
+		"allow a non-loopback listener without a token (local debugging only)",
+	)
 	region := flag.String("region", "", "execution region (optional)")
 	nodeID := flag.String("node-id", "", "routing node ID (defaults to hostname)")
 	tags := flag.String("tags", "", "comma-separated routing tags")
@@ -78,7 +81,6 @@ func main() {
 		RedisPassword: *redisPass,
 		RedisDB:       *redisDB,
 		Token:         *token,
-		StrictAuth:    *strictAuth,
 		PHPBin:        *phpBin,
 		PHPEntry:      *phpEntry,
 		PHPCommand:    *phpCmd,
@@ -113,18 +115,21 @@ func main() {
 				}
 			}
 		}
-		if f.Name == "strict-auth" {
-			fc.StrictAuth = *strictAuth
-		}
 	})
 	if fc.Driver == "" {
 		fc.Driver = "file"
 	}
 
-	if warning, err := server.ListenPolicy(fc.Addr, fc.Token, fc.StrictAuth); err != nil {
-		log.Fatal(err)
-	} else if warning != "" {
-		log.Print(warning)
+	// Environment tokens keep container and service-manager secrets out of CLI args.
+	if envToken := strings.TrimSpace(os.Getenv("TASKD_TOKEN")); envToken != "" {
+		fc.Token = envToken
+	}
+	fc.Token = strings.TrimSpace(fc.Token)
+	if err := server.ValidateListenAddress(fc.Addr, fc.Token); err != nil {
+		if !*allowInsecureNoAuth {
+			log.Fatal(err)
+		}
+		log.Printf("SECURITY WARNING: %v (explicitly allowed for local debugging)", err)
 	}
 
 	var (
@@ -238,6 +243,9 @@ func main() {
 		Addr:              fc.Addr,
 		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {

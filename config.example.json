@@ -8,7 +8,7 @@
   "redis_password": "",
   "redis_db": 0,
   "redis_prefix": "deckcore_taskd",
-  "token": "change-me-in-production",
+  "token": "",
   "region": "",
   "node_id": "",
   "tags": [],

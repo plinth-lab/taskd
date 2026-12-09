@@ -50,7 +50,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/jobs/", s.withAuth(s.handleJobItem))
 	mux.HandleFunc("/api/crons", s.withAuth(s.handleCrons))
 	mux.HandleFunc("/api/crons/", s.withAuth(s.handleCronItem))
-	return mux
+	return s.limitJSONBodies(mux)
+}
+
+const maxJSONRequestBodyBytes = 4 << 20
+
+// limitJSONBodies caps POST request bodies before JSON decoders allocate memory for them.
+func (s *Server) limitJSONBodies(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxJSONRequestBodyBytes)
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -317,6 +329,7 @@ func writeJSON(w http.ResponseWriter, code int, payload any) {
 var dashboardHTML string
 
 // ValidateListenAddress prevents unauthenticated access beyond explicit loopback hosts.
+// Placeholder tokens are treated as unconfigured so copied examples cannot expose an API.
 func ValidateListenAddress(addr, token string) error {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -324,8 +337,10 @@ func ValidateListenAddress(addr, token string) error {
 	}
 	// Do not resolve arbitrary DNS names: their address can change after validation.
 	loopback := strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
-	if !loopback && strings.TrimSpace(token) == "" {
-		return fmt.Errorf("security: refusing non-loopback listener %q without a token; set -token or config token (X-Taskd-Token), or bind to 127.0.0.1 / localhost / [::1]", addr)
+	trimmedToken := strings.TrimSpace(token)
+	placeholder := strings.EqualFold(trimmedToken, "change-me-in-production")
+	if !loopback && (trimmedToken == "" || placeholder) {
+		return fmt.Errorf("security: refusing non-loopback listener %q without a non-placeholder token; set -token, TASKD_TOKEN, or config token (X-Taskd-Token), or bind to 127.0.0.1 / localhost / [::1]", addr)
 	}
 	return nil
 }
