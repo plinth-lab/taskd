@@ -248,6 +248,7 @@ MySQL 启动通过 `INFORMATION_SCHEMA` 检查 Job/Cron 表并增量添加三个
 - **`schedule_files`**（`string[]`，也可通过 `-schedule-file a.json,schedules/*.json` 传入）：支持单文件或 `filepath.Glob` 通配符（相对路径基于主配置文件所在目录解析）。
 - **`schedule_command`**（`string[]`，可选）：启动时在 `php_work_dir`（叠加 `php_env`）下执行指定命令，直接解析其 stdout 输出的 JSON 清单（例如 `["php", "bin/run", "schedules:export"]`），默认超时 30 秒。
 - **合并优先级**：`schedule_files` → `schedule_command` → 主 `config.json` 内的 `queues` / `crons`（同 `queue.name` 或同 `cron.id` 以后者覆盖前者）。
+- **热重载**：无需重启进程，可通过 `POST /api/schedules/reload`（带 `X-Taskd-Token`）或向进程发送 `SIGHUP`（`kill -HUP <pid>`）即时重新加载 `schedule_files` 与 `schedule_command`。
 - **便捷归一与语法糖**：
   - 队列配置兼容 `mode: "serial"`（自动归一化为 `concurrency: 1`）与默认 `timeout_sec: 300`；
   - Cron 项支持直接写 `stages` 二维数组（自动编译为 `executor: "pipeline"`、`args: stages`、默认 `partition_key: "cron:<id>"`），并兼容 `target_regions` / `target_nodes` / `target_tags`（及单数别名 `target_region` / `target_node`）。

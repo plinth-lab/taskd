@@ -157,33 +157,41 @@ func main() {
 	if *cfgPath != "" {
 		baseDir = filepath.Dir(*cfgPath)
 	}
-	loadedSchedules, err := schedule.Load(schedule.LoadOptions{
-		BaseDir:         baseDir,
-		WorkDir:         fc.PHPWorkDir,
-		Env:             fc.PHPEnv,
-		ScheduleFiles:   fc.ScheduleFiles,
-		ScheduleCommand: fc.ScheduleCommand,
-		InlineQueues:    fc.Queues,
-		InlineCrons:     fc.Crons,
-	})
-	if err != nil {
-		log.Fatalf("load schedules: %v", err)
-	}
-	for _, q := range loadedSchedules.Queues {
-		if err := st.EnsureQueue(q); err != nil {
-			log.Fatal(err)
+	reloadSchedules := func() (int, int, error) {
+		loaded, loadErr := schedule.Load(schedule.LoadOptions{
+			BaseDir:         baseDir,
+			WorkDir:         fc.PHPWorkDir,
+			Env:             fc.PHPEnv,
+			ScheduleFiles:   fc.ScheduleFiles,
+			ScheduleCommand: fc.ScheduleCommand,
+			InlineQueues:    fc.Queues,
+			InlineCrons:     fc.Crons,
+		})
+		if loadErr != nil {
+			return 0, 0, loadErr
 		}
-	}
-	now := time.Now()
-	for _, c := range loadedSchedules.Crons {
-		if expr, err := cron.Parse(c.Expr); err == nil {
-			c.NextRunAt = expr.Next(now)
-			if err := st.UpsertCron(c); err != nil {
-				log.Fatal(err)
+		for _, q := range loaded.Queues {
+			if err := st.EnsureQueue(q); err != nil {
+				return 0, 0, err
 			}
-		} else {
-			log.Printf("skip invalid cron %q (%s): %v", c.ID, c.Expr, err)
 		}
+		now := time.Now()
+		appliedCrons := 0
+		for _, c := range loaded.Crons {
+			if expr, err := cron.Parse(c.Expr); err == nil {
+				c.NextRunAt = expr.Next(now)
+				if err := st.UpsertCron(c); err != nil {
+					return 0, 0, err
+				}
+				appliedCrons++
+			} else {
+				log.Printf("skip invalid cron %q (%s): %v", c.ID, c.Expr, err)
+			}
+		}
+		return len(loaded.Queues), appliedCrons, nil
+	}
+	if _, _, err := reloadSchedules(); err != nil {
+		log.Fatalf("load schedules: %v", err)
 	}
 
 	eng := engine.New(st, engine.Config{
@@ -204,9 +212,31 @@ func main() {
 
 	eng.Start(ctx)
 
+	sighupCh := make(chan os.Signal, 1)
+	signal.Notify(sighupCh, syscall.SIGHUP)
+	defer signal.Stop(sighupCh)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sighupCh:
+				qCount, cCount, reloadErr := reloadSchedules()
+				if reloadErr != nil {
+					log.Printf("[taskd] SIGHUP schedule reload failed: %v", reloadErr)
+				} else {
+					log.Printf("[taskd] SIGHUP reloaded schedules: queues=%d crons=%d", qCount, cCount)
+				}
+			}
+		}
+	}()
+
+	apiServer := server.New(st, eng, fc.Token, fc.Driver)
+	apiServer.SetScheduleReloader(reloadSchedules)
+
 	srv := &http.Server{
 		Addr:              fc.Addr,
-		Handler:           server.New(st, eng, fc.Token, fc.Driver).Handler(),
+		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

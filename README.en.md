@@ -248,6 +248,7 @@ For multi-module applications (such as PHP `modules/<module>/schedule.php` orche
 - **`schedule_files`** (`string[]`, or CLI `-schedule-file a.json,schedules/*.json`): loads one or more JSON schedule bundles or `filepath.Glob` patterns (relative paths resolve against the main config directory).
 - **`schedule_command`** (`string[]`, optional): executes an argv command in `php_work_dir` (with `php_env` overlaid, 30s timeout) and parses its stdout as a schedule JSON bundle (e.g. `["php", "bin/run", "schedules:export"]`).
 - **Merge precedence**: `schedule_files` → `schedule_command` → inline `queues` / `crons` in `config.json` (later entries override by `queue.name` or `cron.id`).
+- **Hot reload**: trigger `POST /api/schedules/reload` (with `X-Taskd-Token`) or send `SIGHUP` (`kill -HUP <pid>`) to reload `schedule_files` and `schedule_command` without restarting the process.
 - **Normalization & `stages` sugar**:
   - Queues accept `mode: "serial"` (normalized to `concurrency: 1`) and default `timeout_sec` to `300`.
   - Crons accept declarative `stages` (automatically compiled to `executor: "pipeline"`, `args: stages`, and default `partition_key: "cron:<id>"`), plus `target_regions` / `target_nodes` / `target_tags` (and singular aliases `target_region` / `target_node`).
