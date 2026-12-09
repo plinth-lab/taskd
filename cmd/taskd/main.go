@@ -9,14 +9,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/plinth-lab/taskd/internal/cron"
 	"github.com/plinth-lab/taskd/internal/engine"
-	"github.com/plinth-lab/taskd/internal/schedule"
 	"github.com/plinth-lab/taskd/internal/server"
 	"github.com/plinth-lab/taskd/internal/store"
 )
@@ -41,11 +39,9 @@ type fileConfig struct {
 	PHPEntry      string              `json:"php_entry"`
 	PHPCommand    string              `json:"php_command"`
 	PHPWorkDir    string              `json:"php_work_dir"`
-	HTTPBaseURL     string              `json:"http_base_url"`
-	ScheduleFiles   []string            `json:"schedule_files,omitempty"`
-	ScheduleCommand []string            `json:"schedule_command,omitempty"`
-	Queues          []store.QueueConfig `json:"queues"`
-	Crons           []store.CronSpec    `json:"crons"`
+	HTTPBaseURL   string              `json:"http_base_url"`
+	Queues        []store.QueueConfig `json:"queues"`
+	Crons         []store.CronSpec    `json:"crons"`
 }
 
 func main() {
@@ -66,7 +62,6 @@ func main() {
 	region := flag.String("region", "", "execution region (optional)")
 	nodeID := flag.String("node-id", "", "routing node ID (defaults to hostname)")
 	tags := flag.String("tags", "", "comma-separated routing tags")
-	scheduleFiles := flag.String("schedule-file", "", "comma-separated JSON schedule bundle files or globs")
 	flag.Parse()
 
 	fc := fileConfig{
@@ -104,12 +99,6 @@ func main() {
 			for _, tag := range strings.Split(*tags, ",") {
 				if tag = strings.TrimSpace(tag); tag != "" {
 					fc.Tags = append(fc.Tags, tag)
-				}
-			}
-		case "schedule-file":
-			for _, sf := range strings.Split(*scheduleFiles, ",") {
-				if sf = strings.TrimSpace(sf); sf != "" {
-					fc.ScheduleFiles = append(fc.ScheduleFiles, sf)
 				}
 			}
 		}
@@ -153,45 +142,21 @@ func main() {
 	if err := st.EnsureQueue(store.QueueConfig{Name: "parallel_fast", Concurrency: 4, TimeoutSec: 300, Description: "默认多进程并行队列"}); err != nil {
 		log.Fatal(err)
 	}
-	baseDir := ""
-	if *cfgPath != "" {
-		baseDir = filepath.Dir(*cfgPath)
+	for _, q := range fc.Queues {
+		if err := st.EnsureQueue(q); err != nil {
+			log.Fatal(err)
+		}
 	}
-	reloadSchedules := func() (int, int, error) {
-		loaded, loadErr := schedule.Load(schedule.LoadOptions{
-			BaseDir:         baseDir,
-			WorkDir:         fc.PHPWorkDir,
-			Env:             fc.PHPEnv,
-			ScheduleFiles:   fc.ScheduleFiles,
-			ScheduleCommand: fc.ScheduleCommand,
-			InlineQueues:    fc.Queues,
-			InlineCrons:     fc.Crons,
-		})
-		if loadErr != nil {
-			return 0, 0, loadErr
-		}
-		for _, q := range loaded.Queues {
-			if err := st.EnsureQueue(q); err != nil {
-				return 0, 0, err
+	now := time.Now()
+	for _, c := range fc.Crons {
+		if expr, err := cron.Parse(c.Expr); err == nil {
+			c.NextRunAt = expr.Next(now)
+			if err := st.UpsertCron(c); err != nil {
+				log.Fatal(err)
 			}
+		} else {
+			log.Printf("skip invalid cron %q (%s): %v", c.ID, c.Expr, err)
 		}
-		now := time.Now()
-		appliedCrons := 0
-		for _, c := range loaded.Crons {
-			if expr, err := cron.Parse(c.Expr); err == nil {
-				c.NextRunAt = expr.Next(now)
-				if err := st.UpsertCron(c); err != nil {
-					return 0, 0, err
-				}
-				appliedCrons++
-			} else {
-				log.Printf("skip invalid cron %q (%s): %v", c.ID, c.Expr, err)
-			}
-		}
-		return len(loaded.Queues), appliedCrons, nil
-	}
-	if _, _, err := reloadSchedules(); err != nil {
-		log.Fatalf("load schedules: %v", err)
 	}
 
 	eng := engine.New(st, engine.Config{
@@ -212,31 +177,9 @@ func main() {
 
 	eng.Start(ctx)
 
-	sighupCh := make(chan os.Signal, 1)
-	signal.Notify(sighupCh, syscall.SIGHUP)
-	defer signal.Stop(sighupCh)
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-sighupCh:
-				qCount, cCount, reloadErr := reloadSchedules()
-				if reloadErr != nil {
-					log.Printf("[taskd] SIGHUP schedule reload failed: %v", reloadErr)
-				} else {
-					log.Printf("[taskd] SIGHUP reloaded schedules: queues=%d crons=%d", qCount, cCount)
-				}
-			}
-		}
-	}()
-
-	apiServer := server.New(st, eng, fc.Token, fc.Driver)
-	apiServer.SetScheduleReloader(reloadSchedules)
-
 	srv := &http.Server{
 		Addr:              fc.Addr,
-		Handler:           apiServer.Handler(),
+		Handler:           server.New(st, eng, fc.Token, fc.Driver).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

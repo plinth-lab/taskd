@@ -17,32 +17,23 @@ import (
 	"github.com/plinth-lab/taskd/internal/store"
 )
 
-// ScheduleReloadFunc reloads declarative schedule bundles and returns the applied queue and cron counts.
-type ScheduleReloadFunc func() (queues int, crons int, err error)
-
 type Server struct {
-	store          store.Store
-	engine         *engine.Engine
-	token          string
-	driver         string
-	scheduleReload ScheduleReloadFunc
+	store  store.Store
+	engine *engine.Engine
+	token  string
+	driver string
 }
 
 func New(st store.Store, eng *engine.Engine, token, driver string) *Server {
 	return &Server{store: st, engine: eng, token: token, driver: driver}
 }
 
-// SetScheduleReloader registers the callback invoked by POST /api/schedules/reload.
-func (s *Server) SetScheduleReloader(fn ScheduleReloadFunc) {
-	s.scheduleReload = fn
-}
-
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleDashboard)
 	mux.HandleFunc("/api/health", s.handleHealth)
+	mux.HandleFunc("/metrics", s.withAuth(s.handleMetrics))
 	mux.HandleFunc("/api/nodes", s.withAuth(s.handleNodes))
-	mux.HandleFunc("/api/schedules/reload", s.withAuth(s.handleSchedulesReload))
 	mux.HandleFunc("/api/queues", s.withAuth(s.handleQueues))
 	mux.HandleFunc("/api/queues/", s.withAuth(s.handleQueueAction))
 	mux.HandleFunc("/api/jobs", s.withAuth(s.handleJobs))
@@ -60,27 +51,6 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
-}
-
-func (s *Server) handleSchedulesReload(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
-		return
-	}
-	if s.scheduleReload == nil {
-		writeJSON(w, http.StatusNotImplemented, map[string]any{"ok": false, "error": "schedule reload not configured"})
-		return
-	}
-	queues, crons, err := s.scheduleReload()
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":     true,
-		"queues": queues,
-		"crons":  crons,
-	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
