@@ -110,6 +110,11 @@ func (s *RedisStore) leaseKey(jobID string) string        { return s.k("lease:" 
 func (s *RedisStore) NodeID() string                      { return s.nodeID }
 func (s *RedisStore) Close() error                        { return s.rdb.Close() }
 
+// Ping checks Redis connectivity without issuing queue or job listing commands.
+func (s *RedisStore) Ping(ctx context.Context) error {
+	return s.rdb.Ping(ctx).Err()
+}
+
 // syncLegacyIndexes ensures any pre-existing pending/running jobs from older taskd versions
 // are indexed in the O(log N) ready ZSET and running Set on startup.
 func (s *RedisStore) syncLegacyIndexes() {

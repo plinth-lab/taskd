@@ -2,6 +2,7 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
@@ -72,6 +73,11 @@ func (s *MySQLStore) tbl(name string) string {
 
 func (s *MySQLStore) Close() error {
 	return s.db.Close()
+}
+
+// Ping checks database connectivity without scanning job or queue tables.
+func (s *MySQLStore) Ping(ctx context.Context) error {
+	return s.db.PingContext(ctx)
 }
 
 func (s *MySQLStore) EnsureQueue(cfg QueueConfig) error {

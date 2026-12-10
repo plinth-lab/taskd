@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/plinth-lab/taskd/internal/cron"
@@ -24,12 +25,17 @@ import (
 type ScheduleReloadFunc func() (queues int, crons int, err error)
 
 type Server struct {
-	store          store.Store
-	engine         *engine.Engine
-	token          string
-	driver         string
-	scheduleReload ScheduleReloadFunc
+	store           store.Store
+	engine          *engine.Engine
+	token           string
+	driver          string
+	scheduleReload  ScheduleReloadFunc
+	healthMu        sync.Mutex
+	healthCheckedAt time.Time
+	healthErr       error
 }
+
+const healthProbeCacheTTL = 2 * time.Second
 
 func New(st store.Store, eng *engine.Engine, token, driver string) *Server {
 	return &Server{store: st, engine: eng, token: token, driver: driver}
@@ -145,6 +151,13 @@ func (s *Server) handleSchedulesReload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	if err := s.cachedStoreReadiness(); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"ok":    false,
+			"error": "store unavailable",
+		})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"region":         s.engine.Identity().Region,
 		"tags":           s.engine.Identity().Tags,
@@ -154,6 +167,44 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"is_cron_leader": s.engine.IsCronLeader(),
 		"time":           time.Now().Format(time.RFC3339),
 	})
+}
+
+// cachedStoreReadiness serializes probes and reuses the result for a short
+// window so unauthenticated /api/health traffic cannot amplify storage load.
+func (s *Server) cachedStoreReadiness() error {
+	s.healthMu.Lock()
+	defer s.healthMu.Unlock()
+	if !s.healthCheckedAt.IsZero() && time.Since(s.healthCheckedAt) < healthProbeCacheTTL {
+		return s.healthErr
+	}
+	s.healthErr = s.probeStoreReadiness()
+	s.healthCheckedAt = time.Now()
+	return s.healthErr
+}
+
+// probeStoreReadiness keeps /api/health cheap while still surfacing broken storage.
+func (s *Server) probeStoreReadiness() (err error) {
+	if s.store == nil {
+		return nil
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("store readiness probe panic: %v", recovered)
+		}
+	}()
+	probe, ok := s.store.(interface{ Ping(context.Context) error })
+	if !ok {
+		// FileStore is process-local and has no remote connection to probe. All
+		// remote stores must expose Ping so health never falls back to a costly
+		// ListQueues() GROUP BY scan on an unauthenticated endpoint.
+		if _, inProcess := s.store.(*store.FileStore); inProcess {
+			return nil
+		}
+		return errors.New("store does not implement Ping(context.Context)")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return probe.Ping(ctx)
 }
 
 func (s *Server) handleQueues(w http.ResponseWriter, r *http.Request) {
