@@ -19,6 +19,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Install redis-server for isolated store tests
+        run: sudo apt-get update && sudo apt-get install -y redis-server
       - run: node --test tests/dashboard.test.mjs
       - run: go test -race ./...
       - run: go build ./cmd/taskd
