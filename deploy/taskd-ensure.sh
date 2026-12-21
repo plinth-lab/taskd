@@ -11,6 +11,7 @@ LOG_FILE="${TASKD_LOG_FILE:-/var/log/taskd.log}"
 LOCK_FILE="${TASKD_LOCK_FILE:-/tmp/taskd-ensure.lock}"
 
 LOCK_DIR=""
+USING_FLOCK=0
 release_lock() {
   if [ -n "${LOCK_DIR}" ]; then
     rmdir "${LOCK_DIR}" 2>/dev/null || true
@@ -25,6 +26,7 @@ acquire_lock() {
     if ! flock -n 9; then
       exit 0
     fi
+    USING_FLOCK=1
   else
     # Fallback atomic lock for macOS/BSD where flock is unavailable
     local dir="${LOCK_FILE}.d"
@@ -79,7 +81,12 @@ if [ -n "${LIVE_PID}" ]; then
 fi
 
 mkdir -p "$(dirname "${PID_FILE}")" "$(dirname "${LOG_FILE}")" 2>/dev/null || true
-nohup "${BIN}" -config "${CONFIG}" >> "${LOG_FILE}" 2>&1 < /dev/null &
+# Close flock fd 9 in the child so the long-running daemon never holds the watchdog lock.
+if [ "${USING_FLOCK}" = "1" ]; then
+  nohup "${BIN}" -config "${CONFIG}" >> "${LOG_FILE}" 2>&1 < /dev/null 9>&- &
+else
+  nohup "${BIN}" -config "${CONFIG}" >> "${LOG_FILE}" 2>&1 < /dev/null &
+fi
 NEW_PID=$!
 printf '%s\n' "${NEW_PID}" > "${PID_FILE}"
 sleep 0.6
