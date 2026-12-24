@@ -123,6 +123,25 @@ func (s *MySQLStore) GetQueue(name string) (QueueConfig, bool) {
 	return cfg, true
 }
 
+func (s *MySQLStore) ListQueueConfigs() []QueueConfig {
+	rows, err := s.db.Query("SELECT `name`, `concurrency`, `timeout_sec`, `paused`, `description` FROM `" + s.tbl("queue") + "` ORDER BY `name` ASC")
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []QueueConfig
+	for rows.Next() {
+		var q QueueConfig
+		var paused int
+		if err := rows.Scan(&q.Name, &q.Concurrency, &q.TimeoutSec, &paused, &q.Description); err != nil {
+			continue
+		}
+		q.Paused = paused != 0
+		out = append(out, q)
+	}
+	return out
+}
+
 func (s *MySQLStore) ListQueues() []QueueStats {
 	rows, err := s.db.Query("SELECT `name`, `concurrency`, `timeout_sec`, `paused`, `description` FROM `" + s.tbl("queue") + "` ORDER BY `name` ASC")
 	if err != nil {

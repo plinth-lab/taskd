@@ -199,6 +199,17 @@ func (s *FileStore) SetQueuePaused(name string, paused bool) error {
 	return s.commitLocked(func() { s.queues[name] = old })
 }
 
+func (s *FileStore) ListQueueConfigs() []QueueConfig {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]QueueConfig, 0, len(s.queues))
+	for _, q := range s.queues {
+		out = append(out, q)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
 func (s *FileStore) ListQueues() []QueueStats {
 	s.mu.Lock()
 	defer s.mu.Unlock()

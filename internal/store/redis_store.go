@@ -105,7 +105,9 @@ func (s *RedisStore) readyKey(queue string) string        { return s.k("ready:" 
 func (s *RedisStore) partKey(queue string) string         { return s.k("part:" + queue) }
 func (s *RedisStore) uniqKey(queue, uKey string) string   { return s.k("uniq:" + queue + ":" + uKey) }
 func (s *RedisStore) runningKey() string                  { return s.k("running") }
-func (s *RedisStore) queueRunningKey(queue string) string { return s.k("qrunning:" + queue) }
+func (s *RedisStore) queueRunningKey(queue string) string  { return s.k("qrunning:" + queue) }
+func (s *RedisStore) queueTerminalKey(queue string) string { return s.k("qterm:" + queue) }
+func (s *RedisStore) terminalInitKey() string              { return s.k("qterm_v1") }
 func (s *RedisStore) leaseKey(jobID string) string        { return s.k("lease:" + jobID) }
 func (s *RedisStore) NodeID() string                      { return s.nodeID }
 func (s *RedisStore) Close() error                        { return s.rdb.Close() }
@@ -115,14 +117,24 @@ func (s *RedisStore) Ping(ctx context.Context) error {
 	return s.rdb.Ping(ctx).Err()
 }
 
-// syncLegacyIndexes ensures any pre-existing pending/running jobs from older taskd versions
-// are indexed in the O(log N) ready ZSET and running Set on startup.
+// syncLegacyIndexes ensures any pre-existing pending/running jobs and per-queue terminal
+// status counters from older versions are indexed on startup without scanning on steady-state polls.
 func (s *RedisStore) syncLegacyIndexes() {
 	ctx := context.Background()
 	s.withDistributedLock(ctx, "global", func() {
 		all, err := s.rdb.HGetAll(ctx, s.k("jobs")).Result()
-		if err != nil || len(all) == 0 {
+		if err != nil {
 			return
+		}
+		type termCounts struct {
+			succeeded int64
+			dead      int64
+		}
+		counts := make(map[string]*termCounts)
+		if qMap, qErr := s.rdb.HGetAll(ctx, s.k("queues")).Result(); qErr == nil {
+			for name := range qMap {
+				counts[name] = &termCounts{}
+			}
 		}
 		pipe := s.rdb.Pipeline()
 		for id, raw := range all {
@@ -130,9 +142,25 @@ func (s *RedisStore) syncLegacyIndexes() {
 			if json.Unmarshal([]byte(raw), &j) != nil {
 				continue
 			}
-			pipe.Eval(ctx, luaSyncJobIndexes, s.transitionKeys(&j),
-				id, raw, string(j.Status), j.PartitionKey, j.RunAt.UnixMilli(), s.k("lease:"))
+			c := counts[j.Queue]
+			if c == nil {
+				c = &termCounts{}
+				counts[j.Queue] = c
+			}
+			switch j.Status {
+			case StatusSucceeded:
+				c.succeeded++
+			case StatusDead, StatusFailed:
+				c.dead++
+			case StatusPending, StatusRunning:
+				pipe.Eval(ctx, luaSyncJobIndexes, s.transitionKeys(&j),
+					id, raw, string(j.Status), j.PartitionKey, j.RunAt.UnixMilli(), s.k("lease:"))
+			}
 		}
+		for qName, c := range counts {
+			pipe.HSet(ctx, s.queueTerminalKey(qName), "succeeded", c.succeeded, "dead", c.dead)
+		}
+		pipe.Set(ctx, s.terminalInitKey(), "1", 0)
 		_, _ = pipe.Exec(ctx)
 	})
 }
@@ -240,48 +268,122 @@ func (s *RedisStore) GetQueue(name string) (QueueConfig, bool) {
 	return cfg, true
 }
 
-func (s *RedisStore) ListQueues() []QueueStats {
+func (s *RedisStore) ListQueueConfigs() []QueueConfig {
 	ctx := context.Background()
 	qMap, err := s.rdb.HGetAll(ctx, s.k("queues")).Result()
 	if err != nil {
 		return nil
 	}
-	stats := make(map[string]*QueueStats, len(qMap))
+	out := make([]QueueConfig, 0, len(qMap))
 	for _, raw := range qMap {
 		var cfg QueueConfig
 		if json.Unmarshal([]byte(raw), &cfg) == nil {
-			stats[cfg.Name] = &QueueStats{QueueConfig: cfg}
+			out = append(out, cfg)
 		}
-	}
-	jMap, err := s.rdb.HGetAll(ctx, s.k("jobs")).Result()
-	if err == nil {
-		for _, raw := range jMap {
-			var j Job
-			if json.Unmarshal([]byte(raw), &j) != nil {
-				continue
-			}
-			st, ok := stats[j.Queue]
-			if !ok {
-				continue
-			}
-			switch j.Status {
-			case StatusPending:
-				st.Pending++
-			case StatusRunning:
-				st.Running++
-			case StatusSucceeded:
-				st.Succeeded++
-			case StatusDead, StatusFailed:
-				st.Dead++
-			}
-		}
-	}
-	out := make([]QueueStats, 0, len(stats))
-	for _, st := range stats {
-		out = append(out, *st)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+func (s *RedisStore) ListQueues() []QueueStats {
+	cfgs := s.ListQueueConfigs()
+	if len(cfgs) == 0 {
+		return []QueueStats{}
+	}
+	ctx := context.Background()
+	type queueCmds struct {
+		pending *redis.IntCmd
+		running *redis.IntCmd
+		term    *redis.SliceCmd
+	}
+	pipe := s.rdb.Pipeline()
+	initCmd := pipe.Exists(ctx, s.terminalInitKey())
+	cmds := make([]queueCmds, len(cfgs))
+	for i, cfg := range cfgs {
+		cmds[i] = queueCmds{
+			pending: pipe.ZCard(ctx, s.readyKey(cfg.Name)),
+			running: pipe.SCard(ctx, s.queueRunningKey(cfg.Name)),
+			term:    pipe.HMGet(ctx, s.queueTerminalKey(cfg.Name), "succeeded", "dead"),
+		}
+	}
+	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
+		out := make([]QueueStats, 0, len(cfgs))
+		for _, cfg := range cfgs {
+			out = append(out, QueueStats{QueueConfig: cfg})
+		}
+		return out
+	}
+	if initCmd.Val() == 0 {
+		s.syncLegacyIndexes()
+		return s.listQueuesInitialized(ctx, cfgs)
+	}
+	out := make([]QueueStats, 0, len(cfgs))
+	for i, cfg := range cfgs {
+		st := QueueStats{
+			QueueConfig: cfg,
+			Pending:     int(cmds[i].pending.Val()),
+			Running:     int(cmds[i].running.Val()),
+		}
+		vals := cmds[i].term.Val()
+		if len(vals) >= 1 {
+			st.Succeeded = parseNonNegCounter(vals[0])
+		}
+		if len(vals) >= 2 {
+			st.Dead = parseNonNegCounter(vals[1])
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+func (s *RedisStore) listQueuesInitialized(ctx context.Context, cfgs []QueueConfig) []QueueStats {
+	type queueCmds struct {
+		pending *redis.IntCmd
+		running *redis.IntCmd
+		term    *redis.SliceCmd
+	}
+	pipe := s.rdb.Pipeline()
+	cmds := make([]queueCmds, len(cfgs))
+	for i, cfg := range cfgs {
+		cmds[i] = queueCmds{
+			pending: pipe.ZCard(ctx, s.readyKey(cfg.Name)),
+			running: pipe.SCard(ctx, s.queueRunningKey(cfg.Name)),
+			term:    pipe.HMGet(ctx, s.queueTerminalKey(cfg.Name), "succeeded", "dead"),
+		}
+	}
+	_, _ = pipe.Exec(ctx)
+	out := make([]QueueStats, 0, len(cfgs))
+	for i, cfg := range cfgs {
+		st := QueueStats{
+			QueueConfig: cfg,
+			Pending:     int(cmds[i].pending.Val()),
+			Running:     int(cmds[i].running.Val()),
+		}
+		vals := cmds[i].term.Val()
+		if len(vals) >= 1 {
+			st.Succeeded = parseNonNegCounter(vals[0])
+		}
+		if len(vals) >= 2 {
+			st.Dead = parseNonNegCounter(vals[1])
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+func parseNonNegCounter(v any) int {
+	s, ok := v.(string)
+	if !ok || s == "" {
+		return 0
+	}
+	var n int
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0
+		}
+		n = n*10 + int(s[i]-'0')
+	}
+	return n
 }
 
 func (s *RedisStore) UpsertCron(spec CronSpec) error {
@@ -435,14 +537,20 @@ func (s *RedisStore) pruneLocked(ctx context.Context) {
 			_ = s.rdb.LPush(ctx, s.k("order"), oldID).Err()
 			break
 		}
+		var evictedJob Job
+		hasEvicted := false
 		if err == nil {
-			var j Job
-			if json.Unmarshal([]byte(raw), &j) == nil && (j.Status == StatusPending || j.Status == StatusRunning) {
-				_ = s.rdb.RPush(ctx, s.k("order"), oldID).Err()
-				continue
+			if json.Unmarshal([]byte(raw), &evictedJob) == nil {
+				if evictedJob.Status == StatusPending || evictedJob.Status == StatusRunning {
+					_ = s.rdb.RPush(ctx, s.k("order"), oldID).Err()
+					continue
+				}
+				hasEvicted = true
 			}
 		}
-		_ = s.rdb.HDel(ctx, s.k("jobs"), oldID).Err()
+		if removed, delErr := s.rdb.HDel(ctx, s.k("jobs"), oldID).Result(); delErr == nil && removed > 0 && hasEvicted {
+			s.decrementTerminalCounter(ctx, evictedJob.Queue, evictedJob.Status)
+		}
 	}
 }
 
@@ -613,6 +721,7 @@ func (s *RedisStore) RetryNow(id string) (*Job, error) {
 			retErr = fmt.Errorf("job %q is currently running", id)
 			return
 		}
+		prevStatus := j.Status
 		j.Status = StatusPending
 		j.RunAt = time.Now()
 		j.Error = ""
@@ -623,6 +732,7 @@ func (s *RedisStore) RetryNow(id string) (*Job, error) {
 		if _, retErr = pipe.Exec(ctx); retErr != nil {
 			return
 		}
+		s.decrementTerminalCounter(ctx, j.Queue, prevStatus)
 		out = &j
 	})
 	if lockErr != nil {
@@ -653,22 +763,62 @@ func (s *RedisStore) ListJobs(queue string, status JobStatus, limit int) []*Job 
 		return nil
 	}
 	out := make([]*Job, 0, limit)
-	for i := len(ids) - 1; i >= 0 && len(out) < limit; i-- {
-		raw, err := s.rdb.HGet(ctx, s.k("jobs"), ids[i]).Result()
+	const batchSize = 256
+	for end := len(ids); end > 0 && len(out) < limit; end -= batchSize {
+		start := end - batchSize
+		if start < 0 {
+			start = 0
+		}
+		chunkLen := end - start
+		fields := make([]string, chunkLen)
+		for i := 0; i < chunkLen; i++ {
+			fields[i] = ids[end-1-i]
+		}
+		vals, err := s.rdb.HMGet(ctx, s.k("jobs"), fields...).Result()
 		if err != nil {
 			continue
 		}
-		var j Job
-		if json.Unmarshal([]byte(raw), &j) != nil {
-			continue
+		for _, v := range vals {
+			if len(out) >= limit {
+				break
+			}
+			raw, ok := v.(string)
+			if !ok || raw == "" {
+				continue
+			}
+			var j Job
+			if json.Unmarshal([]byte(raw), &j) != nil {
+				continue
+			}
+			if queue != "" && j.Queue != queue {
+				continue
+			}
+			if status != "" && j.Status != status {
+				continue
+			}
+			out = append(out, &j)
 		}
-		if queue != "" && j.Queue != queue {
-			continue
-		}
-		if status != "" && j.Status != status {
-			continue
-		}
-		out = append(out, &j)
 	}
 	return out
+}
+
+var luaDecrNonNeg = redis.NewScript(`
+local cur = tonumber(redis.call("HGET", KEYS[1], ARGV[1]) or "0")
+if cur and cur > 0 then
+  return redis.call("HINCRBY", KEYS[1], ARGV[1], -1)
+end
+return 0
+`)
+
+func (s *RedisStore) decrementTerminalCounter(ctx context.Context, queue string, status JobStatus) {
+	field := ""
+	switch status {
+	case StatusSucceeded:
+		field = "succeeded"
+	case StatusDead, StatusFailed:
+		field = "dead"
+	default:
+		return
+	}
+	_, _ = luaDecrNonNeg.Run(ctx, s.rdb, []string{s.queueTerminalKey(queue)}, field).Result()
 }

@@ -54,5 +54,11 @@ type StaleJobRecoverer interface {
 	RecoverStaleRunningJobs() int
 }
 
+// QueueConfigLister is an optional fast path for enumerating configured queues
+// without scanning or aggregating job status histograms across the entire job store.
+type QueueConfigLister interface {
+	ListQueueConfigs() []QueueConfig
+}
+
 // Close is a no-op for FileStore.
 func (s *FileStore) Close() error { return nil }

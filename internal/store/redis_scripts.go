@@ -39,8 +39,17 @@ if ARGV[5] ~= '' and redis.call('HGET', KEYS[6], ARGV[5]) == ARGV[1] then
 end
 if ARGV[6] == 'pending' then
   redis.call('ZADD', KEYS[2], ARGV[7], ARGV[1])
-elseif ARGV[8] ~= '' and redis.call('GET', KEYS[7]) == ARGV[1] then
-  redis.call('DEL', KEYS[7])
+else
+  if ARGV[8] ~= '' and redis.call('GET', KEYS[7]) == ARGV[1] then
+    redis.call('DEL', KEYS[7])
+  end
+  if KEYS[8] and KEYS[8] ~= '' then
+    if ARGV[6] == 'succeeded' then
+      redis.call('HINCRBY', KEYS[8], 'succeeded', 1)
+    elseif ARGV[6] == 'dead' or ARGV[6] == 'failed' then
+      redis.call('HINCRBY', KEYS[8], 'dead', 1)
+    end
+  end
 end
 return 1
 `

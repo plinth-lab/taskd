@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 func newTestRedisPair(t *testing.T) (*RedisStore, *RedisStore, func()) {
@@ -278,4 +280,103 @@ func TestRedisMultiNodeGlobalConcurrencyCap(t *testing.T) {
 	}
 	b.Complete(j2.ID, StatusSucceeded, "ok", "", "", time.Time{})
 	b.Complete(j3.ID, StatusSucceeded, "ok", "", "", time.Time{})
+}
+
+
+type hgetallDetectorHook struct {
+	jobsKey     string
+	jobsScanned int
+}
+
+func (h *hgetallDetectorHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *hgetallDetectorHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "hgetall" && len(cmd.Args()) >= 2 && fmt.Sprint(cmd.Args()[1]) == h.jobsKey {
+			h.jobsScanned++
+		}
+		return next(ctx, cmd)
+	}
+}
+func (h *hgetallDetectorHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		for _, cmd := range cmds {
+			if cmd.Name() == "hgetall" && len(cmd.Args()) >= 2 && fmt.Sprint(cmd.Args()[1]) == h.jobsKey {
+				h.jobsScanned++
+			}
+		}
+		return next(ctx, cmds)
+	}
+}
+
+func TestRedisListQueuesAndConfigsAvoidFullJobHashScan(t *testing.T) {
+	prefix := fmt.Sprintf("jobd_qstats_%d", time.Now().UnixNano())
+	if testRedisAddr == "" {
+		t.Skip("sandbox denies local sockets; Redis socket integration unavailable")
+	}
+	a, err := NewRedisStoreWithNodeID(testRedisAddr, "", 0, prefix, 4, "node-stats")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx := context.Background()
+		if keys, _ := a.rdb.Keys(ctx, prefix+":*").Result(); len(keys) > 0 {
+			_ = a.rdb.Del(ctx, keys...).Err()
+		}
+		_ = a.Close()
+	}()
+
+	if err := a.EnsureQueue(QueueConfig{Name: "alpha", Concurrency: 2, TimeoutSec: 60}); err != nil {
+		t.Fatal(err)
+	}
+
+	hook := &hgetallDetectorHook{jobsKey: a.k("jobs")}
+	a.rdb.AddHook(hook)
+
+	// Enqueue 5 jobs (maxJobs=4): 3 succeed (1 oldest succeeded gets pruned), 1 dead -> retry -> pending, 1 running.
+	now := time.Now()
+	for i := 0; i < 3; i++ {
+		j, err := a.Enqueue(&Job{Queue: "alpha", Handler: fmt.Sprintf("ok_%d", i), RunAt: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, _ := a.ClaimNext("alpha", now, nil)
+		if err := a.CompleteClaim(c, StatusSucceeded, "done", "", "", time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		_ = j
+	}
+	deadJob, _ := a.Enqueue(&Job{Queue: "alpha", Handler: "fail_1", RunAt: now})
+	cDead, _ := a.ClaimNext("alpha", now, nil)
+	if err := a.CompleteClaim(cDead, StatusDead, "", "boom", "exit 1", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	// Trigger prune by enqueuing a 5th job (drops oldest succeeded job, keeping succeeded=2, dead=1, pending=1).
+	runJob, _ := a.Enqueue(&Job{Queue: "alpha", Handler: "run_1", RunAt: now})
+	_, _ = a.ClaimNext("alpha", now, nil)
+	_ = runJob
+
+	cfgs := a.ListQueueConfigs()
+	if len(cfgs) != 1 || cfgs[0].Name != "alpha" {
+		t.Fatalf("unexpected configs: %+v", cfgs)
+	}
+	stats := a.ListQueues()
+	if len(stats) != 1 {
+		t.Fatalf("unexpected stats len: %+v", stats)
+	}
+	if stats[0].Pending != 0 || stats[0].Running != 1 || stats[0].Succeeded != 2 || stats[0].Dead != 1 {
+		t.Fatalf("unexpected queue stats after prune: %+v", stats[0])
+	}
+
+	// RetryNow transitions dead -> pending and decrements dead counter cleanly.
+	if _, err := a.RetryNow(deadJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	stats = a.ListQueues()
+	if stats[0].Pending != 1 || stats[0].Running != 1 || stats[0].Succeeded != 2 || stats[0].Dead != 0 {
+		t.Fatalf("unexpected queue stats after RetryNow: %+v", stats[0])
+	}
+
+	if hook.jobsScanned != 0 {
+		t.Fatalf("expected 0 HGETALL on %s during steady-state ListQueueConfigs/ListQueues, got %d", a.k("jobs"), hook.jobsScanned)
+	}
 }

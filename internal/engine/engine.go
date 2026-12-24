@@ -126,7 +126,7 @@ func (e *Engine) Start(parent context.Context) {
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
-		ticker := time.NewTicker(time.Second)
+		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
@@ -208,22 +208,35 @@ func (e *Engine) Notify() {
 }
 
 func (e *Engine) syncQueueWorkers(ctx context.Context) {
-	queues := e.store.ListQueues()
+	var names []string
+	if lister, ok := e.store.(store.QueueConfigLister); ok {
+		cfgs := lister.ListQueueConfigs()
+		names = make([]string, 0, len(cfgs))
+		for _, q := range cfgs {
+			names = append(names, q.Name)
+		}
+	} else {
+		queues := e.store.ListQueues()
+		names = make([]string, 0, len(queues))
+		for _, q := range queues {
+			names = append(names, q.Name)
+		}
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for _, q := range queues {
-		if e.queueWorkers[q.Name] {
+	for _, qName := range names {
+		if e.queueWorkers[qName] {
 			continue
 		}
-		e.queueWorkers[q.Name] = true
-		if e.activePartitions[q.Name] == nil {
-			e.activePartitions[q.Name] = make(map[string]bool)
+		e.queueWorkers[qName] = true
+		if e.activePartitions[qName] == nil {
+			e.activePartitions[qName] = make(map[string]bool)
 		}
-		qName := q.Name
+		name := qName
 		e.wg.Add(1)
 		go func() {
 			defer e.wg.Done()
-			e.runQueueDispatcher(ctx, qName)
+			e.runQueueDispatcher(ctx, name)
 		}()
 	}
 }

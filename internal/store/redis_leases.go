@@ -159,7 +159,7 @@ func (s *RedisStore) finishClaim(claim *Job, status JobStatus, stdout, stderr, e
 			j.DurationMs = 0
 		}
 		b, _ := json.Marshal(&j)
-		keys := append(s.transitionKeys(&j), s.uniqKey(j.Queue, j.UniqueKey))
+		keys := append(s.transitionKeys(&j), s.uniqKey(j.Queue, j.UniqueKey), s.queueTerminalKey(j.Queue))
 		pipe := s.rdb.TxPipeline()
 		result := pipe.Eval(ctx, luaFinishJob, keys, id, raw, b,
 			s.leaseValue(claim.leaseToken), j.PartitionKey, string(status), j.RunAt.UnixMilli(), j.UniqueKey)
